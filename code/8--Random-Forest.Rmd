@@ -42,6 +42,11 @@ conflicted::conflicts_prefer(dplyr::select)
 ```{r data, results = FALSE}
 plots <- st_read(here("data/processed/fuels_analysis.gpkg"), layer = "allplotsDS") 
 
+plots %>%
+  st_drop_geometry() %>%
+  group_by(Incid_Name) %>%
+  summarize(n = count(row))
+
 plots$Northness[is.na(plots$Northness)] <- 0
 
 plots_100m <- filter(plots, Radius == 100)
@@ -183,8 +188,8 @@ Explainer
 ```{r hi100-explainer}
 hi100_explainer <- explain_tidymodels(
   final_fitted_hi100,
-  data = hi100_train %>% st_drop_geometry() %>% dplyr::select(all_of(preds), Incid_Name),
-  y = hi100_train$Prop_High_Sev,
+  data = plots_100m %>% st_drop_geometry() %>% dplyr::select(all_of(preds), Incid_Name),
+  y = plots_100m$Prop_High_Sev,
   verbose = FALSE
 )
 ```
@@ -323,8 +328,8 @@ Explainer
 ```{r hi250-explainer}
 hi250_explainer <- explain_tidymodels(
   final_fitted_hi250,
-  data = hi250_train %>% st_drop_geometry() %>% dplyr::select(all_of(preds), Incid_Name),
-  y = hi250_train$Prop_High_Sev,
+  data = plots_250m %>% st_drop_geometry() %>% dplyr::select(all_of(preds), Incid_Name),
+  y = plots_250m$Prop_High_Sev,
   verbose = FALSE
 )
 ```
@@ -463,8 +468,8 @@ Explainer
 ```{r hi500-explainer}
 hi500_explainer <- explain_tidymodels(
   final_fitted_hi500,
-  data = hi500_train %>% st_drop_geometry() %>% dplyr::select(all_of(preds), Incid_Name),
-  y = hi500_train$Prop_High_Sev,
+  data = plots_500m %>% st_drop_geometry() %>% dplyr::select(all_of(preds), Incid_Name),
+  y = plots_500m$Prop_High_Sev,
   verbose = FALSE
 )
 ```
@@ -609,8 +614,8 @@ Explainer
 ```{r mohi100-explainer}
 mohi100_explainer <- explain_tidymodels(
   final_fitted_mohi100,
-  data = mohi100_train %>% st_drop_geometry() %>% dplyr::select(all_of(preds), Incid_Name),
-  y = mohi100_train$Prop_Mod_High_Sev,
+  data = plots_100m %>% st_drop_geometry() %>% dplyr::select(all_of(preds), Incid_Name),
+  y = plots_100m$Prop_Mod_High_Sev,
   verbose = FALSE
 )
 ```
@@ -749,8 +754,8 @@ Explainer
 ```{r mohi250-explainer}
 mohi250_explainer <- explain_tidymodels(
   final_fitted_mohi250,
-  data = mohi250_train %>% st_drop_geometry() %>% dplyr::select(all_of(preds), Incid_Name),
-  y = mohi250_train$Prop_Mod_High_Sev,
+  data = plots_250m %>% st_drop_geometry() %>% dplyr::select(all_of(preds), Incid_Name),
+  y = plots_250m$Prop_Mod_High_Sev,
   verbose = FALSE
 )
 ```
@@ -890,8 +895,8 @@ Explainer
 ```{r mohi500-explainer}
 mohi500_explainer <- explain_tidymodels(
   final_fitted_mohi500,
-  data = mohi500_train %>% st_drop_geometry() %>% dplyr::select(all_of(preds), Incid_Name),
-  y = mohi500_train$Prop_Mod_High_Sev,
+  data = plots_500m %>% st_drop_geometry() %>% dplyr::select(all_of(preds), Incid_Name),
+  y = plots_500m$Prop_Mod_High_Sev,
   verbose = FALSE
 )
 ```
@@ -1116,9 +1121,15 @@ Build ggplots - RMSE
 ```{r comb-plot2}
 # Custom color palette
 scale_colors <- c(
-  "100m"  = "#FFE135",
-  "250m" = "#E60026",
-  "500m" = "#0070FF"
+  "100m"  = "#56B4E9",
+  "250m" = "#E69F00",
+  "500m" = "#009E73"
+)
+
+scale_colors <- c(
+  "100m"  = "#D99B00",
+  "250m" = "#2166AC",
+  "500m" = "#B2182B"
 )
 
 scale_color_radius <- scale_color_manual(
@@ -1145,7 +1156,7 @@ var_labels <- c(
 
 # --- Plot A: VIP High Severity ---
 p_a <- ggplot(df_vip_hi, aes(x = rmse_increase_pct, y = reorder(variable, rmse_increase_pct), color = Scale)) +
-  geom_point(size = 6, alpha = 0.8) +
+  geom_point(size = 6) +
   scale_color_radius +
   scale_y_discrete(labels = var_labels) +
   labs(x = NULL, y = NULL) +
@@ -1161,17 +1172,17 @@ p_b <- ggplot(df_pdp_hi, aes(x = `_x_`, y = `_yhat_`, color = Scale)) +
   guides(color = "none") +
   theme_bw() +
   theme(panel.grid.minor = element_blank(),
-        axis.title.y = element_text(size = 28))
+        axis.title.y = element_text(size = 30))
 
 # --- Plot C: VIP Moderate/High Severity ---
 p_c <- ggplot(df_vip_mohi, aes(x = rmse_increase_pct, y = reorder(variable, rmse_increase_pct), color = Scale)) +
-  geom_point(size = 6, alpha = 0.8) +
+  geom_point(size = 6) +
   scale_color_radius +
   scale_y_discrete(labels = var_labels) +
   labs(x = "Increase in RMSE (%)", y = NULL) +
   theme_bw() +
   theme(panel.grid.minor = element_blank(),
-        axis.title.x = element_text(size = 28))
+        axis.title.x = element_text(size = 30))
 
 # --- Plot D: PDP Moderate/High Severity ---
 p_d <- ggplot(df_pdp_mohi, aes(x = `_x_`, y = `_yhat_`, color = Scale)) +
@@ -1182,18 +1193,18 @@ p_d <- ggplot(df_pdp_mohi, aes(x = `_x_`, y = `_yhat_`, color = Scale)) +
   guides(color = "none") + 
   theme_bw() +
   theme(panel.grid.minor = element_blank(),
-        axis.title.x = element_text(size = 28),
-        axis.title.y = element_text(size = 28))
+        axis.title.x = element_text(size = 30),
+        axis.title.y = element_text(size = 30))
 
 fig1 <- (p_a + p_b) / (p_c + p_d) +
   plot_layout(guides = "collect") +
   plot_annotation(tag_levels = "a") &
   theme(
-    plot.tag = element_text(face = "bold", size = 32),
-    axis.text = element_text(size = 28),
+    plot.tag = element_text(face = "bold", size = 34),
+    axis.text = element_text(size = 30),
     legend.position = "right",
-    legend.title    = element_text(size = 28),
-    legend.text     = element_text(size = 28),
+    legend.title    = element_text(size = 30),
+    legend.text     = element_text(size = 30),
     legend.key.size = unit(2, "cm"), 
     legend.box.spacing = unit(1, "cm")
   )
@@ -1202,12 +1213,11 @@ fig1 <- (p_a + p_b) / (p_c + p_d) +
 print(fig1)
 
 ggsave(
-  filename = "documents/figures/VIP_PDP.png",
+  filename = "documents/figures/VIP_PDP_Full.png",
   plot     = fig1,
-  width    = 20,
-  height   = 14,
-  units    = "in",
-  dpi      = 300
+  width    = 20.72,
+  height   = 13.21,
+  units    = "in"
 )
 ```
 
@@ -1370,7 +1380,7 @@ p1 <- ggplot(pd_dab_hi100, aes(Prop_Treated, Daily_Area, fill = yhat)) +
   geom_raster() +
   scale_fill_viridis_c(limits = lims_hi, na.value = "transparent") +
   labs(title = "100m", x = NULL, y = "Daily Area Burned",
-       fill = "Predicted Proportion\nHigh-Severity") +
+       fill = "Prop.High-\nSeverity") +
   theme_bw() +
   theme(panel.grid.minor = element_blank())
 
@@ -1394,48 +1404,54 @@ row_hi   <- (p1 + p2 + p3) + plot_layout(guides = "collect")
 
 #Just High Severity
 fig3 <- row_hi &
-  theme(plot.tag = element_text(face = "bold", size = 14))
+  theme(text = element_text(size = 30, lineheight = 0.3),
+        plot.title = element_text(size = 30)) &
+  scale_x_continuous(breaks = c(0, 0.5, 1))
 fig3
 
 ggsave(
   filename = "documents/figures/Interaction.png",
   plot     = fig3,
-  width    = 10,
-  height   = 3,
-  units    = "in",
-  dpi      = 300
+  width    = 12.93,
+  height   = 4.28,
+  units    = "in"
 )
 ```
 
 # Average reduction in percent area burned at high severity between 0 and 1 treated area
 
 ```{r}
-# trt_effect <- function(explainer) {
-#   dat <- explainer$data
-# 
-#   d0 <- dat; d0$Prop_Treated <- 0   # untreated
-#   d1 <- dat; d1$Prop_Treated <- 1   # fully treated
-# 
-#   p0 <- predict(explainer$model, new_data = d0)$.pred
-#   p1 <- predict(explainer$model, new_data = d1)$.pred
-# 
-#   tibble::tibble(
-#     mean_pred_untreated = mean(p0),
-#     mean_pred_treated   = mean(p1),
-#     abs_diff            = mean(p1) - mean(p0),                 # in proportion units
-#     pct_diff            = (mean(p1) - mean(p0)) / mean(p0) * 100  # relative % change
-#   )
-# }
-# 
-# results <- dplyr::bind_rows(
-#   "High sev, 100m"   = trt_effect(hi100_explainer),
-#   "High sev, 250m"   = trt_effect(hi250_explainer),
-#   "High sev, 500m"   = trt_effect(hi500_explainer),
-#   "Mod-high, 100m"   = trt_effect(mohi100_explainer),
-#   "Mod-high, 250m"   = trt_effect(mohi250_explainer),
-#   "Mod-high, 500m"   = trt_effect(mohi500_explainer),
-#   .id = "model"
-# )
-# results
-# mean(results$pct_diff)
+trt_effect <- function(explainer) {
+  dat <- explainer$data
+
+  d0 <- dat; d0$Prop_Treated <- 0   # untreated
+  d1 <- dat; d1$Prop_Treated <- 1   # fully treated
+
+  p0 <- predict(explainer$model, new_data = d0)$.pred
+  p1 <- predict(explainer$model, new_data = d1)$.pred
+
+  tibble::tibble(
+    mean_pred_untreated = mean(p0),
+    mean_pred_treated   = mean(p1),
+    abs_diff            = mean(p1) - mean(p0),                 # in proportion units
+    pct_diff            = (mean(p1) - mean(p0)) / mean(p0) * 100  # relative % change
+  )
+}
+
+results <- dplyr::bind_rows(
+  "High sev, 100m"   = trt_effect(hi100_explainer),
+  "High sev, 250m"   = trt_effect(hi250_explainer),
+  "High sev, 500m"   = trt_effect(hi500_explainer),
+  "Mod-high, 100m"   = trt_effect(mohi100_explainer),
+  "Mod-high, 250m"   = trt_effect(mohi250_explainer),
+  "Mod-high, 500m"   = trt_effect(mohi500_explainer),
+  .id = "model"
+)
+results 
+
+results %>%
+  filter(model %in% c("High sev, 100m",
+                    "High sev, 250m",  "High sev, 500m")) %>%
+  summarize(mean(pct_diff))
+mean(results$pct_diff)
 ```

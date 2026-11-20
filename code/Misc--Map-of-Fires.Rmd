@@ -59,6 +59,10 @@ fires_table <- my_fires %>%
 fires_sub <- fires_sub %>%
   left_join(select(fires_table, Incid_Name, fire_num), by = "Incid_Name")
 
+fires_sub %>%
+  st_drop_geometry() %>%
+  write.csv("data/processed/fire_numbers.csv")
+
 # Presentation version for the figure
 fires_table <- fires_table %>%
   select(`#` = fire_num,
@@ -66,6 +70,8 @@ fires_table <- fires_table %>%
          Year = Fire_Year,
          `Area (ha)` = Fire_Area_ha,
          `Prop. Treated` = Proportion_Treated)
+fires_table %>%
+  write.csv("data/processed/fires_table.csv")
 ```
 
 

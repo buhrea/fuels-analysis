@@ -1,0 +1,1446 @@
+---
+title: "Random Forest Models"
+author: "Elizabeth Buhr"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    df_print: paged
+  pdf_document:
+    toc: true
+---
+
+```{r setup, include=FALSE}
+library(knitr)
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE, tidy = TRUE)
+
+set.seed(123)
+```
+
+# Load Packages
+
+```{r packages, include=FALSE}
+library(tidyverse)
+library(sf)
+library(here)
+library(ranger)
+library(tidymodels)
+library(DALEXtra) #Explainer (variable importance, partial dependence, etc)
+library(spatialsample) #Use for spatial cross validation
+library(car) #VIF function
+library(segmented) # break point analysis
+library(pdp) #for use in heatmaps
+library(patchwork) #Combine final figures
+
+conflicted::conflicts_prefer(yardstick::rmse)
+conflicted::conflicts_prefer(dplyr::filter)
+conflicted::conflicts_prefer(dplyr::select)
+```
+
+# Load Data
+
+```{r data, results = FALSE}
+plots <- st_read(here("data/processed/fuels_analysis.gpkg"), layer = "allplotsDS") 
+
+plots$Northness[is.na(plots$Northness)] <- 0
+
+plots_100m <- filter(plots, Radius == 100)
+plots_250m <- filter(plots, Radius == 250)
+plots_500m <- filter(plots, Radius == 500)
+```
+
+# Correlation of Predictor Variables
+
+VIF and linear correlation
+
+```{r correlation}
+model1 <- lm(Prop_High_Sev ~ Prop_Treated + Trt_Age + Northness + Elevation + Slope + Daily_Area + Extreme + TCC + Prop_Conifer + Prop_Conifer_Hardwood + Prop_Hardwood, data = plots)
+
+vif(model1)
+
+# Removing Extreme in favor of Daily_Area and removing Conifer_Hardwood in favor of Conifer
+model2 <- lm(Prop_High_Sev ~ Prop_Treated + Trt_Age + Northness + Elevation + Slope + Daily_Area + TCC + Prop_Conifer + Prop_Hardwood, data = plots)
+
+vif(model2)
+
+preds <- c("Prop_Treated", "Trt_Age", "Northness", "Elevation", "Slope", "Daily_Area", "TCC", "Prop_Conifer", "Prop_Hardwood") #For use later in VIPs
+```
+
+# Proportion of High-Severity
+
+## 100m
+
+```{r hi100-split}
+data_split_hi100 <- initial_split(plots_100m, strata = "Prop_High_Sev", prop = 0.80)
+hi100_train <- training(data_split_hi100)
+hi100_test  <- testing(data_split_hi100)
+```
+
+Create a recipe
+```{r hi100-rec}
+hi100_rec <- recipe(Prop_High_Sev ~ Prop_Treated + Trt_Age + Northness + Elevation + Slope + Daily_Area + TCC + Prop_Conifer + Prop_Hardwood, data = hi100_train)
+
+hi100_prep <- prep(hi100_rec)
+```
+
+Set up a model specification to tune
+```{r hi100-spec}
+tune_spec <- rand_forest(mtry = tune(), 
+                         trees = 2000,
+                         min_n = tune()) %>%
+              set_mode("regression") %>%
+              set_engine("ranger", importance = "permutation")
+```
+
+Set up a workflow
+```{r hi100-flow}
+tune_wf <- workflow() %>%
+  add_recipe(hi100_rec) %>%
+  add_model(tune_spec)
+```
+
+Tune hyperparameters based on RMSE
+```{r hi100-tune}
+hi100_folds <- spatial_clustering_cv(hi100_train)
+
+doParallel::registerDoParallel()
+
+rf_grid <- grid_regular(
+  mtry(range = c(1, 9)),
+  min_n(range = c(1,40)),
+  levels = 5
+)
+
+regular_res <- tune_grid(
+  tune_wf,
+  resamples = hi100_folds,
+  grid = rf_grid
+)
+
+regular_res %>%
+  collect_metrics() %>%
+  filter(.metric == "rmse") %>%
+  mutate(min_n = factor(min_n)) %>%
+  ggplot(aes(mtry, mean, color = min_n)) +
+  geom_line(alpha = 0.5, size = 1.5) +
+  geom_point()
+```
+
+Select Best Fit
+```{r hi100-best}
+best_rmse <- select_best(regular_res, metric = "rmse")
+final_workflow_hi100 <- tune_wf %>%
+  finalize_workflow(best_rmse)
+```
+
+Evaluate metrics across spatial crossvalidation folds
+```{r hi100-metrics}
+rf_res <- 
+    final_workflow_hi100 %>% 
+    fit_resamples(
+      resamples = hi100_folds, 
+      metrics = metric_set(rmse, rsq),
+      control = control_resamples(save_pred = TRUE)
+      ) 
+  
+rf_res %>%  
+  collect_metrics(summarize = TRUE) %>%
+  mutate(Dataset="training") %>% 
+  mutate(Model="RF") 
+
+rf_res %>% 
+  collect_metrics(summarize = FALSE) %>% 
+  dplyr::filter(.metric == "rmse") 
+
+rf_res %>% 
+  collect_metrics(summarize = FALSE) %>% 
+  dplyr::filter(.metric == "rsq") 
+```
+
+Fit Final Model
+```{r hi100-final}
+final_fit_hi100 <- final_workflow_hi100 %>%
+  last_fit(data_split_hi100)
+
+collect_metrics(final_fit_hi100)      # test-set RMSE, R², etc.
+hi100_predictions <- collect_predictions(final_fit_hi100)  # observed vs. predicted on the held-out test set
+ggplot(hi100_predictions, aes(Prop_High_Sev, .pred)) +
+  geom_point(alpha = 0.25)+
+  geom_abline(linetype = "dashed", color = "red") +
+  geom_smooth(method = "lm", color = "black") +
+  labs(
+    x = "Observed",
+    y = "Predicted",
+    color = NULL,
+    title = "Observed vs. Predicted Proportion of High Severity Fire, 100 m"
+  )
+
+final_fitted_hi100 <- final_fit_hi100$.workflow[[1]]
+final_fitted_hi100
+```
+
+Explainer
+```{r hi100-explainer}
+hi100_explainer <- explain_tidymodels(
+  final_fitted_hi100,
+  data = plots_100m %>% st_drop_geometry() %>% dplyr::select(all_of(preds), Incid_Name),
+  y = plots_100m$Prop_High_Sev,
+  verbose = FALSE
+)
+```
+
+Variable Importance Plot 
+```{r hi100-vip}
+# Variable Importance Plots
+vip_hi100 <- variable_importance(hi100_explainer,
+                                variables = preds)
+plot(vip_hi100) 
+```
+
+PDP
+```{r hi100-pdp}
+pdp_hi100 <- model_profile(
+  hi100_explainer,
+  variables = preds,
+  N = NULL
+)
+plot(pdp_hi100)
+```
+
+## 250m
+
+```{r hi250-split}
+data_split_hi250 <- initial_split(plots_250m, strata = "Prop_High_Sev", prop = 0.8)
+hi250_train <- training(data_split_hi250)
+hi250_test  <- testing(data_split_hi250)
+```
+
+Create a recipe
+```{r hi250-rec}
+hi250_rec <- recipe(Prop_High_Sev ~ Prop_Treated + Trt_Age + Northness + Elevation + Slope + Daily_Area + TCC + Prop_Conifer + Prop_Hardwood, data = hi250_train)
+
+hi250_prep <- prep(hi250_rec)
+```
+
+Set up a model specification to tune
+```{r hi250-spec}
+tune_spec <- rand_forest(mtry = tune(), 
+                         trees = 2000,
+                         min_n = tune()) %>%
+              set_mode("regression") %>%
+              set_engine("ranger", importance = "permutation")
+```
+
+Set up a workflow
+```{r hi250-flow}
+tune_wf <- workflow() %>%
+  add_recipe(hi250_rec) %>%
+  add_model(tune_spec)
+```
+
+Tune hyperparameters based on RMSE
+```{r hi250-tune}
+hi250_folds <- spatial_clustering_cv(hi250_train)
+
+doParallel::registerDoParallel()
+#show_notes(.Last.tune.result)
+
+rf_grid <- grid_regular(
+  mtry(range = c(1, 9)),
+  min_n(range = c(1,40)),
+  levels = 5
+)
+
+regular_res <- tune_grid(
+  tune_wf,
+  resamples = hi250_folds,
+  grid = rf_grid
+)
+
+regular_res %>%
+  collect_metrics() %>%
+  filter(.metric == "rmse") %>%
+  mutate(min_n = factor(min_n)) %>%
+  ggplot(aes(mtry, mean, color = min_n)) +
+  geom_line(alpha = 0.5, size = 1.5) +
+  geom_point()
+```
+
+Select Best Fit
+```{r hi250-best}
+best_rmse <- select_best(regular_res, metric = "rmse")
+final_workflow_hi250 <- tune_wf %>%
+  finalize_workflow(best_rmse)
+```
+
+Evaluate metrics across spatial crossvalidation folds
+```{r hi250-metrics}
+rf_res <- 
+    final_workflow_hi250 %>% 
+    fit_resamples(
+      resamples = hi250_folds, 
+      metrics = metric_set(rmse, rsq),
+      control = control_resamples(save_pred = TRUE)
+      ) 
+  
+rf_res %>%  
+  collect_metrics(summarize = TRUE) %>%
+  mutate(Dataset="training") %>% 
+  mutate(Model="RF") 
+
+rf_res %>% 
+  collect_metrics(summarize = FALSE) %>% 
+  filter(.metric == "rmse") 
+
+rf_res %>% 
+  collect_metrics(summarize = FALSE) %>% 
+  dplyr::filter(.metric == "rsq") 
+```
+
+Fit Final Model
+```{r hi250-final}
+final_fit_hi250 <- final_workflow_hi250 %>%
+  last_fit(data_split_hi250)
+
+collect_metrics(final_fit_hi250)      # test-set RMSE, R², etc.
+hi250_predictions <- collect_predictions(final_fit_hi250)  # observed vs. predicted on the held-out test set
+ggplot(hi250_predictions, aes(Prop_High_Sev, .pred)) +
+  geom_point(alpha = 0.25)+
+  geom_abline(linetype = "dashed", color = "red") +
+  geom_smooth(method = "lm", color = "black") +
+  labs(
+    x = "Observed",
+    y = "Predicted",
+    color = NULL,
+    title = "Observed vs. Predicted Proportion of High Severity Fire, 250 m"
+  )
+
+final_fitted_hi250 <- final_fit_hi250$.workflow[[1]]
+final_fitted_hi250
+```
+
+Explainer
+```{r hi250-explainer}
+hi250_explainer <- explain_tidymodels(
+  final_fitted_hi250,
+  data = plots_250m %>% st_drop_geometry() %>% dplyr::select(all_of(preds), Incid_Name),
+  y = plots_250m$Prop_High_Sev,
+  verbose = FALSE
+)
+```
+
+Variable Importance Plot 
+```{r hi250-vip}
+# Variable Importance Plots
+vip_hi250 <- variable_importance(hi250_explainer,
+                                variables = preds)
+plot(vip_hi250) 
+```
+
+PDP
+```{r hi250-pdp}
+pdp_hi250 <- model_profile(
+  hi250_explainer,
+  variables = preds,
+  N = NULL
+)
+plot(pdp_hi250)
+```
+
+## 500m
+
+```{r hi500-split}
+data_split_hi500 <- initial_split(plots_500m, strata = "Prop_High_Sev", prop = 0.8)
+hi500_train <- training(data_split_hi500)
+hi500_test  <- testing(data_split_hi500)
+```
+
+Create a recipe
+```{r hi500-rec}
+hi500_rec <- recipe(Prop_High_Sev ~ Prop_Treated + Trt_Age + Northness + Elevation + Slope + Daily_Area + TCC + Prop_Conifer + Prop_Hardwood, data = hi500_train)
+
+hi500_prep <- prep(hi500_rec)
+```
+
+Set up a model specification to tune
+```{r hi500-spec}
+tune_spec <- rand_forest(mtry = tune(), 
+                         trees = 2000,
+                         min_n = tune()) %>%
+              set_mode("regression") %>%
+              set_engine("ranger", importance = "permutation")
+```
+
+Set up a workflow
+```{r hi500-flow}
+tune_wf <- workflow() %>%
+  add_recipe(hi500_rec) %>%
+  add_model(tune_spec)
+```
+
+Tune hyperparameters based on RMSE
+```{r hi500-tune}
+hi500_folds <- spatial_clustering_cv(hi500_train)
+
+doParallel::registerDoParallel()
+#show_notes(.Last.tune.result)
+
+rf_grid <- grid_regular(
+  mtry(range = c(1, 9)),
+  min_n(range = c(1,40)),
+  levels = 5
+)
+
+regular_res <- tune_grid(
+  tune_wf,
+  resamples = hi500_folds,
+  grid = rf_grid
+)
+
+regular_res %>%
+  collect_metrics() %>%
+  filter(.metric == "rmse") %>%
+  mutate(min_n = factor(min_n)) %>%
+  ggplot(aes(mtry, mean, color = min_n)) +
+  geom_line(alpha = 0.5, size = 1.5) +
+  geom_point()
+```
+
+Select Best Fit
+```{r hi500-best}
+best_rmse <- select_best(regular_res, metric = "rmse")
+final_workflow_hi500 <- tune_wf %>%
+  finalize_workflow(best_rmse)
+```
+
+Evaluate metrics across spatial crossvalidation folds
+```{r hi500-metrics}
+rf_res <- 
+    final_workflow_hi500 %>% 
+    fit_resamples(
+      resamples = hi500_folds, 
+      metrics = metric_set(rmse, rsq),
+      control = control_resamples(save_pred = TRUE)
+      ) 
+  
+rf_res %>%  
+  collect_metrics(summarize = TRUE) %>%
+  mutate(Dataset="training") %>% 
+  mutate(Model="RF") 
+
+rf_res %>% 
+  collect_metrics(summarize = FALSE) %>% 
+  filter(.metric == "rmse") 
+
+rf_res %>% 
+  collect_metrics(summarize = FALSE) %>% 
+  dplyr::filter(.metric == "rsq") 
+```
+
+Fit Final Model
+```{r hi500-final}
+final_fit_hi500 <- final_workflow_hi500 %>%
+  last_fit(data_split_hi500)
+
+collect_metrics(final_fit_hi500)      # test-set RMSE, R², etc.
+hi500_predictions <- collect_predictions(final_fit_hi500)  # observed vs. predicted on the held-out test set
+ggplot(hi500_predictions, aes(Prop_High_Sev, .pred)) +
+  geom_point(alpha = 0.25)+
+  geom_abline(linetype = "dashed", color = "red") +
+  geom_smooth(method = "lm", color = "black") +
+  labs(
+    x = "Observed",
+    y = "Predicted",
+    color = NULL,
+    title = "Observed vs. Predicted Proportion of High Severity Fire, 500 m"
+  )
+
+final_fitted_hi500 <- final_fit_hi500$.workflow[[1]]
+final_fitted_hi500
+```
+
+Explainer
+```{r hi500-explainer}
+hi500_explainer <- explain_tidymodels(
+  final_fitted_hi500,
+  data = plots_500m %>% st_drop_geometry() %>% dplyr::select(all_of(preds), Incid_Name),
+  y = plots_500m$Prop_High_Sev,
+  verbose = FALSE
+)
+```
+
+Variable Importance Plot 
+```{r hi500-vip}
+# Variable Importance Plots
+vip_hi500 <- variable_importance(hi500_explainer,
+                                variables = preds)
+plot(vip_hi500) 
+```
+
+PDP
+```{r hi500-pdp}
+pdp_hi500 <- model_profile(
+  hi500_explainer,
+  variables = preds,
+  N = NULL
+)
+plot(pdp_hi500)
+```
+
+# Proportion of Moderate to High-severity
+
+## 100m
+```{r mohi100-split}
+data_split_mohi100 <- initial_split(plots_100m, strata = "Prop_Mod_High_Sev", prop = 0.8)
+mohi100_train <- training(data_split_mohi100)
+mohi100_test  <- testing(data_split_mohi100)
+```
+
+Create a recipe
+```{r mohi100-rec}
+mohi100_rec <- recipe(Prop_Mod_High_Sev ~ Prop_Treated + Trt_Age + Northness + Elevation + Slope + Daily_Area + TCC + Prop_Conifer + Prop_Hardwood, data = mohi100_train)
+
+mohi100_prep <- prep(mohi100_rec)
+```
+
+Set up a model specification to tune
+```{r mohi100-spec}
+tune_spec <- rand_forest(mtry = tune(), 
+                         trees = 2000,
+                         min_n = tune()) %>%
+              set_mode("regression") %>%
+              set_engine("ranger", importance = "permutation")
+```
+
+Set up a workflow
+```{r mohi100-flow}
+tune_wf <- workflow() %>%
+  add_recipe(mohi100_rec) %>%
+  add_model(tune_spec)
+```
+
+Tune hyperparameters based on RMSE
+```{r mohi100-tune}
+mohi100_folds <- spatial_clustering_cv(mohi100_train)
+
+mohi100_folds %>%
+  mutate(held_out_fire = map(splits, ~ assessment(.x) %>% distinct(Incid_Name))) %>%
+  unnest(held_out_fire) %>%
+  select(id, Incid_Name)
+
+doParallel::registerDoParallel()
+#show_notes(.Last.tune.result)
+
+rf_grid <- grid_regular(
+  mtry(range = c(1, 9)),
+  min_n(range = c(1,40)),
+  levels = 5
+)
+
+regular_res <- tune_grid(
+  tune_wf,
+  resamples = mohi100_folds,
+  grid = rf_grid
+)
+
+regular_res %>%
+  collect_metrics() %>%
+  filter(.metric == "rmse") %>%
+  mutate(min_n = factor(min_n)) %>%
+  ggplot(aes(mtry, mean, color = min_n)) +
+  geom_line(alpha = 0.5, size = 1.5) +
+  geom_point()
+```
+
+Select Best Fit
+```{r mohi100-best}
+best_rmse <- select_best(regular_res, metric = "rmse")
+final_workflow_mohi100 <- tune_wf %>%
+  finalize_workflow(best_rmse)
+```
+
+Evaluate metrics across spatial crossvalidation folds
+```{r mohi100-metrics}
+rf_res <- 
+    final_workflow_mohi100 %>% 
+    fit_resamples(
+      resamples = mohi100_folds, 
+      metrics = metric_set(rmse, rsq),
+      control = control_resamples(save_pred = TRUE)
+      ) 
+  
+rf_res %>%  
+  collect_metrics(summarize = TRUE) %>%
+  mutate(Dataset="training") %>% 
+  mutate(Model="RF") 
+
+rf_res %>% 
+  collect_metrics(summarize = FALSE) %>% 
+  filter(.metric == "rmse") 
+
+rf_res %>% 
+  collect_metrics(summarize = FALSE) %>% 
+  dplyr::filter(.metric == "rsq") 
+```
+
+Fit Final Model
+```{r mohi100-final}
+final_fit_mohi100 <- final_workflow_mohi100 %>%
+  last_fit(data_split_mohi100)
+
+collect_metrics(final_fit_mohi100)      # test-set RMSE, R², etc.
+mohi100_predictions <- collect_predictions(final_fit_mohi100)  # observed vs. predicted on the held-out test set
+ggplot(mohi100_predictions, aes(Prop_Mod_High_Sev, .pred)) +
+  geom_point(alpha = 0.25)+
+  geom_abline(linetype = "dashed", color = "red") +
+  geom_smooth(method = "lm", color = "black") +
+  labs(
+    x = "Observed",
+    y = "Predicted",
+    color = NULL,
+    title = "Observed vs. Predicted Proportion of Moderate to High Severity Fire, 100 m"
+  )
+
+final_fitted_mohi100 <- final_fit_mohi100$.workflow[[1]]
+final_fitted_mohi100
+```
+
+Explainer
+```{r mohi100-explainer}
+mohi100_explainer <- explain_tidymodels(
+  final_fitted_mohi100,
+  data = plots_100m %>% st_drop_geometry() %>% dplyr::select(all_of(preds), Incid_Name),
+  y = plots_100m$Prop_Mod_High_Sev,
+  verbose = FALSE
+)
+```
+
+Variable Importance Plot 
+```{r mohi100-vip}
+# Variable Importance Plots
+vip_mohi100 <- variable_importance(mohi100_explainer,
+                                variables = preds)
+plot(vip_mohi100) 
+```
+
+PDP
+```{r mohi100-pdp}
+pdp_mohi100 <- model_profile(
+  mohi100_explainer,
+  variables = preds,
+  N = NULL
+)
+plot(pdp_mohi100)
+```
+
+## 250m
+
+```{r mohi250-split}
+data_split_mohi250 <- initial_split(plots_250m, strata = "Prop_Mod_High_Sev", prop = 0.8)
+mohi250_train <- training(data_split_mohi250)
+mohi250_test  <- testing(data_split_mohi250)
+```
+
+Create a recipe
+```{r mohi250-rec}
+mohi250_rec <- recipe(Prop_Mod_High_Sev ~ Prop_Treated + Trt_Age + Northness + Elevation + Slope + Daily_Area + TCC + Prop_Conifer + Prop_Hardwood, data = mohi250_train)
+
+mohi250_prep <- prep(mohi250_rec)
+```
+
+Set up a model specification to tune
+```{r mohi250-spec}
+tune_spec <- rand_forest(mtry = tune(), 
+                         trees = 2000,
+                         min_n = tune()) %>%
+              set_mode("regression") %>%
+              set_engine("ranger", importance = "permutation")
+```
+
+Set up a workflow
+```{r mohi250-flow}
+tune_wf <- workflow() %>%
+  add_recipe(mohi250_rec) %>%
+  add_model(tune_spec)
+```
+
+Tune hyperparameters based on RMSE
+```{r mohi250-tune}
+mohi250_folds <- spatial_clustering_cv(mohi250_train)
+
+doParallel::registerDoParallel()
+#show_notes(.Last.tune.result)
+
+rf_grid <- grid_regular(
+  mtry(range = c(1, 9)),
+  min_n(range = c(1,40)),
+  levels = 5
+)
+
+regular_res <- tune_grid(
+  tune_wf,
+  resamples = mohi250_folds,
+  grid = rf_grid
+)
+
+regular_res %>%
+  collect_metrics() %>%
+  filter(.metric == "rmse") %>%
+  mutate(min_n = factor(min_n)) %>%
+  ggplot(aes(mtry, mean, color = min_n)) +
+  geom_line(alpha = 0.5, size = 1.5) +
+  geom_point()
+```
+
+Select Best Fit
+```{r mohi250-best}
+best_rmse <- select_best(regular_res, metric = "rmse")
+final_workflow_mohi250 <- tune_wf %>%
+  finalize_workflow(best_rmse)
+```
+
+Evaluate metrics across spatial crossvalidation folds
+```{r mohi250-metrics}
+rf_res <- 
+    final_workflow_mohi250 %>% 
+    fit_resamples(
+      resamples = mohi250_folds, 
+      metrics = metric_set(rmse, rsq),
+      control = control_resamples(save_pred = TRUE)
+      ) 
+  
+rf_res %>%  
+  collect_metrics(summarize = TRUE) %>%
+  mutate(Dataset="training") %>% 
+  mutate(Model="RF") 
+
+rf_res %>% 
+  collect_metrics(summarize = FALSE) %>% 
+  filter(.metric == "rmse") 
+
+rf_res %>% 
+  collect_metrics(summarize = FALSE) %>% 
+  dplyr::filter(.metric == "rsq") 
+```
+
+Fit Final Model
+```{r mohi250-final}
+final_fit_mohi250 <- final_workflow_mohi250 %>%
+  last_fit(data_split_mohi250)
+
+collect_metrics(final_fit_mohi250)      # test-set RMSE, R², etc.
+mohi250_predictions <- collect_predictions(final_fit_mohi250)  # observed vs. predicted on the held-out test set
+ggplot(mohi250_predictions, aes(Prop_Mod_High_Sev, .pred)) +
+  geom_point(alpha = 0.25)+
+  geom_abline(linetype = "dashed", color = "red") +
+  geom_smooth(method = "lm", color = "black") +
+  labs(
+    x = "Observed",
+    y = "Predicted",
+    color = NULL,
+    title = "Observed vs. Predicted Proportion of Moderate to High Severity Fire, 250 m"
+  )
+
+final_fitted_mohi250 <- final_fit_mohi250$.workflow[[1]]
+final_fitted_mohi250
+```
+
+Explainer
+```{r mohi250-explainer}
+mohi250_explainer <- explain_tidymodels(
+  final_fitted_mohi250,
+  data = plots_250m %>% st_drop_geometry() %>% dplyr::select(all_of(preds), Incid_Name),
+  y = plots_250m$Prop_Mod_High_Sev,
+  verbose = FALSE
+)
+```
+
+Variable Importance Plot 
+```{r mohi250-vip}
+# Variable Importance Plots
+vip_mohi250 <- variable_importance(mohi250_explainer,
+                                variables = preds)
+plot(vip_mohi250) 
+```
+
+PDP
+```{r mohi250-pdp}
+pdp_mohi250 <- model_profile(
+  mohi250_explainer,
+  variables = preds,
+  N = NULL
+)
+plot(pdp_mohi250)
+```
+
+
+## 500m
+
+```{r mohi500-split}
+data_split_mohi500 <- initial_split(plots_500m, strata = "Prop_Mod_High_Sev", prop = 0.8)
+mohi500_train <- training(data_split_mohi500)
+mohi500_test  <- testing(data_split_mohi500)
+```
+
+Create a recipe
+```{r mohi500-rec}
+mohi500_rec <- recipe(Prop_Mod_High_Sev ~ Prop_Treated + Trt_Age + Northness + Elevation + Slope + Daily_Area + TCC + Prop_Conifer + Prop_Hardwood, data = mohi500_train)
+
+mohi500_prep <- prep(mohi500_rec)
+```
+
+Set up a model specification to tune
+```{r mohi500-spec}
+tune_spec <- rand_forest(mtry = tune(), 
+                         trees = 2000,
+                         min_n = tune()) %>%
+              set_mode("regression") %>%
+              set_engine("ranger", importance = "permutation")
+```
+
+Set up a workflow
+```{r mohi500-flow}
+tune_wf <- workflow() %>%
+  add_recipe(mohi500_rec) %>%
+  add_model(tune_spec)
+```
+
+Tune hyperparameters based on RMSE
+```{r mohi500-tune}
+mohi500_folds <- spatial_clustering_cv(mohi500_train)
+
+doParallel::registerDoParallel()
+#show_notes(.Last.tune.result)
+
+rf_grid <- grid_regular(
+  mtry(range = c(1, 9)),
+  min_n(range = c(1,40)),
+  levels = 5
+)
+
+regular_res <- tune_grid(
+  tune_wf,
+  resamples = mohi500_folds,
+  grid = rf_grid
+)
+
+regular_res %>%
+  collect_metrics() %>%
+  filter(.metric == "rmse") %>%
+  mutate(min_n = factor(min_n)) %>%
+  ggplot(aes(mtry, mean, color = min_n)) +
+  geom_line(alpha = 0.5, size = 1.5) +
+  geom_point()
+```
+
+Select Best Fit
+```{r mohi500-best}
+best_rmse <- select_best(regular_res, metric = "rmse")
+final_workflow_mohi500 <- tune_wf %>%
+  finalize_workflow(best_rmse)
+```
+
+Evaluate metrics across spatial crossvalidation folds
+```{r mohi500-metrics}
+rf_res <- 
+    final_workflow_mohi500 %>% 
+    fit_resamples(
+      resamples = mohi500_folds, 
+      metrics = metric_set(rmse, rsq),
+      control = control_resamples(save_pred = TRUE)
+      ) 
+  
+rf_res %>%  
+  collect_metrics(summarize = TRUE) %>%
+  mutate(Dataset="training") %>% 
+  mutate(Model="RF") 
+
+rf_res %>% 
+  collect_metrics(summarize = FALSE) %>% 
+  filter(.metric == "rmse") 
+
+rf_res %>% 
+  collect_metrics(summarize = FALSE) %>% 
+  dplyr::filter(.metric == "rsq") 
+```
+
+Fit Final Model
+```{r mohi500-final}
+final_fit_mohi500 <- final_workflow_mohi500 %>%
+  last_fit(data_split_mohi500)
+
+collect_metrics(final_fit_mohi500)      # test-set RMSE, R², etc.
+mohi500_predictions <- collect_predictions(final_fit_mohi500)  # observed vs. predicted on the held-out test set
+ggplot(mohi500_predictions, aes(Prop_Mod_High_Sev, .pred)) +
+  geom_point(alpha = 0.25)+
+  geom_abline(linetype = "dashed", color = "red") +
+  geom_smooth(method = "lm", color = "black") +
+  labs(
+    x = "Observed",
+    y = "Predicted",
+    color = NULL,
+    title = "Observed vs. Predicted Proportion of Moderate to High Severity Fire, 500 m"
+  )
+
+final_fitted_mohi500 <- final_fit_mohi500$.workflow[[1]]
+final_fitted_mohi500
+```
+
+Explainer
+```{r mohi500-explainer}
+mohi500_explainer <- explain_tidymodels(
+  final_fitted_mohi500,
+  data = plots_500m %>% st_drop_geometry() %>% dplyr::select(all_of(preds), Incid_Name),
+  y = plots_500m$Prop_Mod_High_Sev,
+  verbose = FALSE
+)
+```
+
+Variable Importance Plot 
+```{r mohi500-vip}
+# Variable Importance Plots
+vip_mohi500 <- variable_importance(mohi500_explainer,
+                                variables = preds)
+plot(vip_mohi500) 
+```
+
+PDP
+```{r mohi500-pdp}
+pdp_mohi500 <- model_profile(
+  mohi500_explainer,
+  variables = preds,
+  N = NULL
+)
+plot(pdp_mohi500)
+```
+
+
+# Figures
+
+## Combined Multi-Scale VIP and PDPs
+
+### MSE %
+Variable Importance - Increase in MSE
+
+```{r comb-vip}
+# --- PANEL A: High-Severity Fire VIP ---
+vip_hi_list <- list(
+  "100m"  = vip_hi100,
+  "250m" = vip_hi250,
+  "500m" = vip_hi500
+)
+
+df_vip_hi <- map_dfr(vip_hi_list, as.data.frame, .id = "Scale") %>%
+  mutate(mse = dropout_loss^2) %>%                # RMSE -> MSE, before averaging
+  group_by(Scale) %>%
+  mutate(full_mse = mean(mse[variable == "_full_model_"], na.rm = TRUE)) %>%
+  ungroup() %>%
+  filter(!variable %in% c("_full_model_", "_baseline_")) %>%
+  group_by(Scale, variable) %>%
+  summarise(
+    mse      = mean(mse, na.rm = TRUE),
+    full_mse = first(full_mse),
+    .groups  = "drop"
+  ) %>%
+  mutate(
+    Scale = factor(Scale, levels = c("100m", "250m", "500m")),
+    mse_increase_pct = (mse - full_mse) / full_mse * 100
+  )
+
+# --- PANEL C: Moderate/High-Severity Fire VIP ---
+vip_mohi_list <- list(
+  "100m"  = vip_mohi100,
+  "250m" = vip_mohi250,
+  "500m" = vip_mohi500
+)
+
+df_vip_mohi <- map_dfr(vip_mohi_list, as.data.frame, .id = "Scale") %>%
+  mutate(mse = dropout_loss^2) %>%                # RMSE -> MSE, before averaging
+  group_by(Scale) %>%
+  mutate(full_mse = mean(mse[variable == "_full_model_"], na.rm = TRUE)) %>%
+  ungroup() %>%
+  filter(!variable %in% c("_full_model_", "_baseline_")) %>%
+  group_by(Scale, variable) %>%
+  summarise(
+    mse      = mean(mse, na.rm = TRUE),
+    full_mse = first(full_mse),
+    .groups  = "drop"
+  ) %>%
+  mutate(
+    Scale = factor(Scale, levels = c("100m", "250m", "500m")),
+    mse_increase_pct = (mse - full_mse) / full_mse * 100
+  )
+```
+
+Partial Dependence Plot
+
+```{r comb-pdp}
+# --- PANEL B: High-Severity PDP ---
+pdp_hi_list <- list(
+  "100m"  = pdp_hi100,
+  "250m" = pdp_hi250,
+  "500m" = pdp_hi500
+)
+
+df_pdp_hi <- map_dfr(pdp_hi_list, ~ .x$agr_profiles, .id = "Scale") %>%
+  filter(`_vname_` == "Prop_Treated") %>% # filter to treated area predictor
+  mutate(Scale = factor(Scale, levels = c("100m", "250m", "500m")))
+
+# --- PANEL D: Moderate/High-Severity PDP ---
+pdp_mohi_list <- list(
+  "100m"  = pdp_mohi100,
+  "250m" = pdp_mohi250,
+  "500m" = pdp_mohi500
+)
+
+df_pdp_mohi <- map_dfr(pdp_mohi_list, ~ .x$agr_profiles, .id = "Scale") %>%
+  filter(`_vname_` == "Prop_Treated") %>%
+  mutate(Scale = factor(Scale, levels = c("100m", "250m", "500m")))
+```
+
+Build ggplots
+
+```{r comb-plot}
+# Custom color palette
+scale_colors <- c(
+  "100m"  = "#0d0887",
+  "250m" = "#cc4678",
+  "500m" = "#f0f921"
+)
+
+# --- Plot A: VIP High Severity ---
+p_a <- ggplot(df_vip_hi, aes(x = mse_increase_pct, y = reorder(variable, mse_increase_pct), color = Scale)) +
+  geom_point(size = 2.5) +
+  scale_color_manual(values = scale_colors) +
+  labs(x = NULL, y = NULL) +
+  theme_bw() +
+  theme(panel.grid.minor = element_blank())
+
+# --- Plot B: PDP High Severity ---
+p_b <- ggplot(df_pdp_hi, aes(x = `_x_`, y = `_yhat_`, color = Scale)) +
+  geom_line(linewidth = 1) +
+  scale_color_manual(values = scale_colors) +
+  scale_x_continuous(labels = scales::number_format(accuracy = 0.01)) +
+  labs(x = NULL, y = "p(high-severity fire)") +
+  guides(color = "none") +
+  theme_bw() +
+  theme(panel.grid.minor = element_blank())
+
+# --- Plot C: VIP Moderate/High Severity ---
+p_c <- ggplot(df_vip_mohi, aes(x = mse_increase_pct, y = reorder(variable, mse_increase_pct), color = Scale)) +
+  geom_point(size = 2.5) +
+  scale_color_manual(values = scale_colors) +
+  labs(x = "Increase in MSE (%)", y = NULL) +
+  theme_bw() +
+  theme(panel.grid.minor = element_blank())
+
+# --- Plot D: PDP Moderate/High Severity ---
+p_d <- ggplot(df_pdp_mohi, aes(x = `_x_`, y = `_yhat_`, color = Scale)) +
+  geom_line(linewidth = 1) +
+  scale_color_manual(values = scale_colors) +
+  scale_x_continuous(labels = scales::number_format(accuracy = 0.01)) +
+  labs(x = "Proportion of Area Treated", y = "p(moderate/high-severity fire)") +
+  guides(color = "none") + 
+  theme_bw() +
+  theme(panel.grid.minor = element_blank())
+
+fig1 <- (p_a + p_b) / (p_c + p_d) +
+  plot_layout(guides = "collect") +
+  plot_annotation(tag_levels = "a") &
+  theme(
+    plot.tag = element_text(face = "bold", size = 14),
+    axis.text = element_text(size = 28),
+    legend.position = "right"
+  )
+
+# Display final figure
+print(fig1)
+```
+
+### RMSE %
+
+Variable Importance - RMSE
+
+```{r comb-vip2}
+# --- PANEL A: High-Severity Fire VIP ---
+vip_hi_list <- list(
+  "100m"  = vip_hi100,
+  "250m" = vip_hi250,
+  "500m" = vip_hi500
+)
+
+df_vip_hi <- map_dfr(vip_hi_list, as.data.frame, .id = "Scale") %>%
+  group_by(Scale) %>%
+  mutate(full_rmse = mean(dropout_loss[variable == "_full_model_"], na.rm = TRUE)) %>%
+  ungroup() %>%
+  filter(!variable %in% c("_full_model_", "_baseline_")) %>%
+  group_by(Scale, variable) %>%
+  summarise(
+    rmse      = mean(dropout_loss, na.rm = TRUE),
+    full_rmse = first(full_rmse),
+    .groups   = "drop"
+  ) %>%
+  mutate(
+    Scale = factor(Scale, levels = c("100m", "250m", "500m")),
+    rmse_increase     = rmse - full_rmse,                       # in response units
+    rmse_increase_pct = (rmse - full_rmse) / full_rmse * 100
+  )
+
+# --- PANEL C: Moderate/High-Severity Fire VIP ---
+vip_mohi_list <- list(
+  "100m"  = vip_mohi100,
+  "250m" = vip_mohi250,
+  "500m" = vip_mohi500
+)
+
+df_vip_mohi <- map_dfr(vip_mohi_list, as.data.frame, .id = "Scale") %>%
+  group_by(Scale) %>%
+  mutate(full_rmse = mean(dropout_loss[variable == "_full_model_"], na.rm = TRUE)) %>%
+  ungroup() %>%
+  filter(!variable %in% c("_full_model_", "_baseline_")) %>%
+  group_by(Scale, variable) %>%
+  summarise(
+    rmse      = mean(dropout_loss, na.rm = TRUE),
+    full_rmse = first(full_rmse),
+    .groups   = "drop"
+  ) %>%
+  mutate(
+    Scale = factor(Scale, levels = c("100m", "250m", "500m")),
+    rmse_increase     = rmse - full_rmse,                       # in response units
+    rmse_increase_pct = (rmse - full_rmse) / full_rmse * 100
+  )
+```
+
+Build ggplots - RMSE
+
+```{r comb-plot2}
+# Custom color palette
+scale_colors <- c(
+  "100m"  = "#56B4E9",
+  "250m" = "#E69F00",
+  "500m" = "#009E73"
+)
+
+scale_color_radius <- scale_color_manual(
+  values = scale_colors,
+  labels = c("100", "250", "500"),
+  name   = "Radius (m)",
+  guide  = guide_legend(
+    override.aes   = list(size = 8),
+    title.position = "top",
+    title.hjust    = 0.1
+  ))
+
+var_labels <- c(
+  "Daily_Area" = "Daily Area Burned",
+  "Elevation" = "Elevation",
+  "Northness" = "Northness",
+  "Prop_Conifer" = "Prop. Conifer",
+  "Prop_Hardwood" = "Prop. Hardwood",
+  "Prop_Treated" = "Prop. Treated",
+  "Slope" = "Slope",
+  "TCC" = "Pre-Treatment TCC",
+  "Trt_Age" = "Treatment Age"
+)
+
+# --- Plot A: VIP High Severity ---
+p_a <- ggplot(df_vip_hi, aes(x = rmse_increase_pct, y = reorder(variable, rmse_increase_pct), color = Scale)) +
+  geom_point(size = 6) +
+  scale_color_radius +
+  scale_y_discrete(labels = var_labels) +
+  labs(x = NULL, y = NULL) +
+  theme_bw() +
+  theme(panel.grid.minor = element_blank())
+
+# --- Plot B: PDP High Severity ---
+p_b <- ggplot(df_pdp_hi, aes(x = `_x_`, y = `_yhat_`, color = Scale)) +
+  geom_line(linewidth = 2) +
+  scale_color_manual(values = scale_colors) +
+  scale_x_continuous(labels = scales::number_format(accuracy = 0.01)) +
+  labs(x = NULL, y = "Prop. High-Severity Fire") +
+  guides(color = "none") +
+  theme_bw() +
+  theme(panel.grid.minor = element_blank(),
+        axis.title.y = element_text(size = 86))
+
+# --- Plot C: VIP Moderate/High Severity ---
+p_c <- ggplot(df_vip_mohi, aes(x = rmse_increase_pct, y = reorder(variable, rmse_increase_pct), color = Scale)) +
+  geom_point(size = 6) +
+  scale_color_radius +
+  scale_y_discrete(labels = var_labels) +
+  labs(x = "Increase in RMSE (%)", y = NULL) +
+  theme_bw() +
+  theme(panel.grid.minor = element_blank(),
+        axis.title.x = element_text(size = 86))
+
+# --- Plot D: PDP Moderate/High Severity ---
+p_d <- ggplot(df_pdp_mohi, aes(x = `_x_`, y = `_yhat_`, color = Scale)) +
+  geom_line(linewidth = 2) +
+  scale_color_manual(values = scale_colors) +
+  scale_x_continuous(labels = scales::number_format(accuracy = 0.01)) +
+  labs(x = "Proportion of Area Treated", y = "Prop. Mod/High-Severity Fire") +
+  guides(color = "none") + 
+  theme_bw() +
+  theme(panel.grid.minor = element_blank(),
+        axis.title.x = element_text(size = 86),
+        axis.title.y = element_text(size = 86))
+
+fig1 <- (p_a + p_b) / (p_c + p_d) +
+  plot_layout(guides = "collect") +
+  plot_annotation(tag_levels = "a") &
+  theme(
+    plot.tag = element_text(face = "bold", size = 90),
+    axis.text = element_text(size = 86),
+    legend.position = "right",
+    legend.title    = element_text(size = 86),
+    legend.text     = element_text(size = 86),
+    legend.key.size = unit(2, "cm"), 
+    legend.box.spacing = unit(1, "cm")
+  )
+
+# Display final figure
+print(fig1)
+
+ggsave(
+  filename = "documents/figures/VIP_PDP_Full.png",
+  plot     = fig1,
+  width    = 20,
+  height   = 12,
+  units    = "in"
+)
+```
+
+### RMSE Raw
+
+Vip plots - rmse updated
+```{r}
+vip_hi_list <- list(
+  "100m" = vip_hi100,
+  "250m" = vip_hi250,
+  "500m" = vip_hi500
+)
+
+vip_mohi_list <- list(
+  "100m" = vip_mohi100,
+  "250m" = vip_mohi250,
+  "500m" = vip_mohi500
+)
+
+# Summarise permutation importance: mean increase in RMSE + 95% permutation interval
+summarise_vip <- function(vip_list) {
+  map_dfr(vip_list, as.data.frame, .id = "Scale") %>%
+    group_by(Scale) %>%
+    mutate(full_rmse = mean(dropout_loss[variable == "_full_model_"], na.rm = TRUE)) %>%
+    ungroup() %>%
+    filter(!variable %in% c("_full_model_", "_baseline_")) %>%
+    mutate(rmse_increase = dropout_loss - full_rmse) %>%    # one value per permutation
+    group_by(Scale, variable) %>%
+    summarise(
+      full_rmse     = first(full_rmse),
+      rmse_increase = mean(rmse_increase, na.rm = TRUE),
+      lo            = quantile(dropout_loss - full_rmse, 0.025, na.rm = TRUE),
+      hi            = quantile(dropout_loss - full_rmse, 0.975, na.rm = TRUE),
+      .groups       = "drop"
+    ) %>%
+    mutate(Scale = factor(Scale, levels = c("100m", "250m", "500m")))
+}
+
+df_vip_hi   <- summarise_vip(vip_hi_list)
+df_vip_mohi <- summarise_vip(vip_mohi_list)
+
+# Shared x-axis range for panels a and c (starts at 0, includes error bars)
+vip_xmax <- max(df_vip_hi$hi, df_vip_mohi$hi, na.rm = TRUE)
+vip_xlim <- c(0, vip_xmax * 1.05)
+```
+
+Build ggplots - rmse updated
+
+```{r}
+# Custom color palette
+scale_colors <- c(
+  "100m" = "#0d0887",
+  "250m" = "#cc4678",
+  "500m" = "#f0f921"
+)
+
+pd <- position_dodge(width = 0.6)
+
+# --- Plot A: VIP High Severity ---
+p_a <- ggplot(df_vip_hi,
+              aes(x = rmse_increase, y = reorder(variable, rmse_increase), color = Scale)) +
+  geom_pointrange(aes(xmin = lo, xmax = hi), position = pd, size = 0.4, linewidth = 0.6) +
+  scale_color_manual(values = scale_colors) +
+  scale_x_continuous(limits = vip_xlim, expand = expansion(mult = c(0.02, 0))) +
+  labs(x = NULL, y = NULL) +
+  theme_bw() +
+  theme(panel.grid.minor = element_blank())
+
+# --- Plot B: PDP High Severity (unchanged) ---
+p_b <- ggplot(df_pdp_hi, aes(x = `_x_`, y = `_yhat_`, color = Scale)) +
+  geom_line(linewidth = 1) +
+  scale_color_manual(values = scale_colors) +
+  scale_x_continuous(labels = scales::number_format(accuracy = 0.01)) +
+  labs(x = NULL, y = "p(high-severity fire)") +
+  guides(color = "none") +
+  theme_bw() +
+  theme(panel.grid.minor = element_blank())
+
+# --- Plot C: VIP Moderate/High Severity ---
+p_c <- ggplot(df_vip_mohi,
+              aes(x = rmse_increase, y = reorder(variable, rmse_increase), color = Scale)) +
+  geom_pointrange(aes(xmin = lo, xmax = hi), position = pd, size = 0.4, linewidth = 0.6) +
+  scale_color_manual(values = scale_colors) +
+  scale_x_continuous(limits = vip_xlim, expand = expansion(mult = c(0.02, 0))) +
+  labs(x = "Increase in RMSE (permuted \u2212 full model)", y = NULL) +
+  theme_bw() +
+  theme(panel.grid.minor = element_blank())
+
+# --- Plot D: PDP Moderate/High Severity (unchanged) ---
+p_d <- ggplot(df_pdp_mohi, aes(x = `_x_`, y = `_yhat_`, color = Scale)) +
+  geom_line(linewidth = 1) +
+  scale_color_manual(values = scale_colors) +
+  scale_x_continuous(labels = scales::number_format(accuracy = 0.01)) +
+  labs(x = "Proportion of Area Treated", y = "p(moderate/high-severity fire)") +
+  guides(color = "none") +
+  theme_bw() +
+  theme(panel.grid.minor = element_blank())
+
+fig1 <- (p_a + p_b) / (p_c + p_d) +
+  plot_layout(guides = "collect") +
+  plot_annotation(tag_levels = "a") &
+  theme(
+    plot.tag = element_text(face = "bold", size = 14),
+    legend.position = "right"
+  )
+
+print(fig1)
+```
+
+## Interaction PDPs
+
+```{r int-prep}
+hi100_train <- hi100_train %>% st_drop_geometry
+hi250_train <- hi250_train %>% st_drop_geometry
+hi500_train <- hi500_train %>% st_drop_geometry
+mohi100_train <- mohi100_train %>% st_drop_geometry
+mohi250_train <- mohi250_train %>% st_drop_geometry
+mohi500_train <- mohi500_train %>% st_drop_geometry
+
+pred_fun <- function(object, newdata) {
+  mean(predict(object, new_data = newdata)$.pred)
+}
+```
+
+### Daily Area Burned x Extent Treated
+
+Create dataframes
+
+```{r int-dab-data}
+pd_dab_hi100 <- pdp::partial(
+  final_fitted_hi100,
+  pred.var = c("Prop_Treated", "Daily_Area"),
+  train    = hi100_train,    
+  pred.fun = pred_fun,
+  chull = TRUE
+)
+
+pd_dab_hi250 <- pdp::partial(
+  final_fitted_hi250,
+  pred.var = c("Prop_Treated", "Daily_Area"),
+  train    = hi250_train,    
+  pred.fun = pred_fun,
+  chull = TRUE
+)
+
+pd_dab_hi500 <- pdp::partial(
+  final_fitted_hi500,
+  pred.var = c("Prop_Treated", "Daily_Area"),
+  train    = hi500_train,    
+  pred.fun = pred_fun,
+  chull = TRUE
+)
+```
+
+Build ggplots
+```{r int-dab}
+lims_hi   <- range(c(pd_dab_hi100$yhat,   pd_dab_hi250$yhat,   pd_dab_hi500$yhat))
+
+p1 <- ggplot(pd_dab_hi100, aes(Prop_Treated, Daily_Area, fill = yhat)) +
+  geom_raster() +
+  scale_fill_viridis_c(limits = lims_hi, na.value = "transparent") +
+  labs(title = "100m", x = NULL, y = "Daily Area Burned",
+       fill = "Prop.High-\nSeverity") +
+  theme_bw() +
+  theme(panel.grid.minor = element_blank())
+
+p2 <- ggplot(pd_dab_hi250, aes(Prop_Treated, Daily_Area, fill = yhat)) +
+  geom_raster() +
+  scale_fill_viridis_c(limits = lims_hi, na.value = "transparent") +
+  labs(title = "250m", x = "Proportion Treated", y = NULL) +
+  guides(fill = "none") +
+  theme_bw() +
+  theme(panel.grid.minor = element_blank())
+
+p3 <- ggplot(pd_dab_hi500, aes(Prop_Treated, Daily_Area, fill = yhat)) +
+  geom_raster() +
+  scale_fill_viridis_c(limits = lims_hi, na.value = "transparent") +
+  labs(title = "500m", x = NULL, y = NULL) +
+  guides(fill = "none") +
+  theme_bw() +
+  theme(panel.grid.minor = element_blank())
+
+row_hi   <- (p1 + p2 + p3) + plot_layout(guides = "collect")
+
+#Just High Severity
+fig3 <- row_hi &
+  theme(text = element_text(size = 54, lineheight = 0.2),
+        plot.title = element_text(size = 54)) &
+  scale_x_continuous(breaks = c(0, 0.5, 1))
+fig3
+
+ggsave(
+  filename = "documents/figures/Interaction.png",
+  plot     = fig3,
+  width    = 9,
+  height   = 3,
+  units    = "in"
+)
+```
+
+# Average reduction in percent area burned at high severity between 0 and 1 treated area
+
+```{r}
+trt_effect <- function(explainer) {
+  dat <- explainer$data
+
+  d0 <- dat; d0$Prop_Treated <- 0   # untreated
+  d1 <- dat; d1$Prop_Treated <- 1   # fully treated
+
+  p0 <- predict(explainer$model, new_data = d0)$.pred
+  p1 <- predict(explainer$model, new_data = d1)$.pred
+
+  tibble::tibble(
+    mean_pred_untreated = mean(p0),
+    mean_pred_treated   = mean(p1),
+    abs_diff            = mean(p1) - mean(p0),                 # in proportion units
+    pct_diff            = (mean(p1) - mean(p0)) / mean(p0) * 100  # relative % change
+  )
+}
+
+results <- dplyr::bind_rows(
+  "High sev, 100m"   = trt_effect(hi100_explainer),
+  "High sev, 250m"   = trt_effect(hi250_explainer),
+  "High sev, 500m"   = trt_effect(hi500_explainer),
+  "Mod-high, 100m"   = trt_effect(mohi100_explainer),
+  "Mod-high, 250m"   = trt_effect(mohi250_explainer),
+  "Mod-high, 500m"   = trt_effect(mohi500_explainer),
+  .id = "model"
+)
+results 
+
+results %>%
+  filter(model == c("High sev, 100m",
+                    "High sev, 250m",  "High sev, 500m")) %>%
+  summarize(mean(pct_diff))
+mean(results$pct_diff)
+```

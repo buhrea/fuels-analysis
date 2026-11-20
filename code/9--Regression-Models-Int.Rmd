@@ -15,7 +15,7 @@ knitr::opts_chunk$set(echo = TRUE)
 
 ```{r}
 enter_fit_low <- lmer(RdNBR ~ Type * Point_Num + (1|Incid_Name/Transect_ID), data = enter_df_low, REML = TRUE)
-   
+
 tab_model(enter_fit_low)
 
 # Residual diagnostic plots for m1
@@ -121,6 +121,8 @@ diff_all <- bind_rows(
   mutate(severity = factor(severity, levels = c("High", "Moderate", "Low")),
          Zone = if_else(Point_Num <= 5, "Outside Treatment", "Inside Treatment")) 
 
+# View the exact estimates, confidence intervals, and p-values
+print(diff_all, n = 30)
 # Annotation data: High facet only, with matching factor levels
 high_df <- data.frame(
   severity = factor("High", levels = levels(diff_all$severity))
@@ -170,7 +172,7 @@ fig1 <- ggplot(diff_all, aes(x = Point_Num, y = estimate)) +
 
   # Labels & Theme
   labs(x = "Transect Point",
-       y = "RdNBR Difference") +
+       y = "RdNBR Difference (Entering - Control)") +
   theme_bw(base_size = 13) +
   theme(strip.text = element_text(face = "bold", size = 28),
         panel.grid.minor = element_blank(),
@@ -183,8 +185,8 @@ fig1
 ggsave(
   filename = "documents/figures/Entering_Effect.png",
   plot     = fig1,
-  width    = 20,
-  height   = 7,
+  width    = 20.72,
+  height   = 7.25,
   units    = "in",
   dpi      = 300
 )
