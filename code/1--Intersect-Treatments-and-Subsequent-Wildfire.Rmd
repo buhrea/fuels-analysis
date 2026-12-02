@@ -42,7 +42,6 @@ treats <- treats %>%
   st_zm(drop=TRUE, what = "ZM") %>% #drop third and forth dimension
   st_cast("MULTIPOLYGON") %>% #convert to simpler geometry 
   filter(MGT_TYPE != "Reforestation") %>%
-  filter(!ACTIVITY %in% c("Pile Fuels", "Mastication", "Manual", "Mulching", "Mechanical", "Lop and Scatter", "Chemical")) %>% #Remove "Rearrangement" Treatments
   st_make_valid(treats) %>%
   rename("geometry" = "Shape")
 
@@ -62,18 +61,18 @@ state_boundary <- st_read("D:/Spatial_Data/States/cb_2018_us_state_20m.shp") %>%
   filter(STUSPS == "CO")
 
 # Using perimeter data for 1984-2024
-allfires <- st_read("D:/Spatial_Data/mtbs_perimeter_data/mtbs_perims_DD.shp") %>%
+allfires <- st_read("D:/Spatial_Data/Fire/MTBS/mtbs_perimeter_data/mtbs_perims_DD.shp") %>%
   st_transform(target_crs) %>%
-  mutate(Ig_Date = as.Date(Ig_Date), YEAR_COMP =year(Ig_Date)) %>%   # convert to date
-  filter(Incid_Type=="Wildfire") %>%
+  mutate(Ig_Date = as.Date(ig_date), YEAR_COMP =year(ig_date)) %>%   # convert to date
+  filter(incid_type=="Wildfire") %>%
   filter(YEAR_COMP >= 2000) %>%
   st_filter(state_boundary, .predicate = st_intersects) %>%
   st_make_valid()
 
 allfires <- allfires %>%
-  rename(OBJECTID = Event_ID,
-         MGT_TYPE = Incid_Type,
-         EVENT_NAME = Incid_Name) %>%
+  rename(OBJECTID = event_id,
+         MGT_TYPE = incid_type,
+         EVENT_NAME = incid_name) %>%
   select("OBJECTID", "EVENT_NAME", "MGT_TYPE", "Ig_Date", "YEAR_COMP")
 ```
 
@@ -91,16 +90,18 @@ We will find which wildfires intersect with previous treatments, then filter bot
 
 ## Load Fresh MTBS Fire Perimeters 
 
-I am filtering for fires from 2010 on. Perimeter data was pre-processed by HART lab.
+I am filtering for fires from 2010 on. 
 
 ```{r}
-# Using perimeter data for 1984-2024
-fires <- st_read("D:/Spatial_Data/mtbs_perimeter_data/mtbs_perims_DD.shp") %>% 
+# Using perimeter data for 1984-2024, filter to 2010
+fires <- st_read("D:/Spatial_Data/Fire/MTBS/mtbs_perimeter_data/mtbs_perims_DD.shp") %>% 
   st_transform(target_crs) %>% 
-  mutate(Ig_Date = as.Date(Ig_Date), Fire_Year = year(Ig_Date)) %>%  
+  mutate(Ig_Date = as.Date(ig_date), Fire_Year = year(ig_date)) %>%  
   filter(Fire_Year>=2010) %>%  
-  filter(Incid_Type=="Wildfire") %>%
-  filter(grepl("CO", Event_ID)) %>% 
+  filter(incid_type=="Wildfire") %>%
+  filter(grepl("CO", event_id)) %>% 
+  rename(Event_ID = event_id,
+         Incid_Name = incid_name) %>%
   st_make_valid()
 ```
 
