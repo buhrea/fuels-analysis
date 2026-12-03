@@ -68,15 +68,27 @@ treatments <- treatments %>%
   mutate(Trt_Type = case_when(
     MGT_TYPE == "Wildfire" ~ "Wildfire",
     ACTIVITY %in% c("Removal", "Pile Burn") ~ "Removal",
-    ACTIVITY %in% "Broadcast Burn" ~ "Broadcast Burn"
+    ACTIVITY %in% "Broadcast Burn" ~ "Broadcast Burn",
+    ACTIVITY %in% c("Pile Fuels", "Mastication", "Manual", "Mulching", "Mechanical", "Lop and Scatter", "Chemical") ~ "Rearrangement"
   ))
 
-flat <- st_union(treatments)
+treatments_burn <- treatments %>%
+  filter(Trt_Type %in% c("Wildfire", "Broadcast Burn")) %>%
+  st_make_valid()
+flat_burn <- st_union(treatments_burn)
+
+treatments_remo <- treatments %>%
+  filter(Trt_Type == "Removal")
+flat_remo <- st_union(treatments_remo)
+
+treatments_rear <- treatments %>%
+  filter(Trt_Type == "Rearrangement")
+flat_rear <- st_union(treatments_rear)
 ```
 
 # Plot Selection
 
-Candidate plot centers are generated within each fire interior (excluding a 550 m edge buffer). Candidates are retained if mean TCC is at least 10% at all buffer scales, then stratified into bins of proportion treated area at the 250 m scale. Plots are selected per fire up to a fixed quota per bin, subject to a 1000 m minimum spacing between plot centers.
+Candidate plot centers are generated within each fire interior (excluding a 550 m edge buffer). Candidates are retained if mean TCC is at least 10% at all buffer scales, then stratified into bins of proportion treated area at the 100 m scale. Plots are selected per fire up to a fixed quota per bin, subject to a 1000 m minimum spacing between plot centers.
 
 ```{r}
 # Shrink the fires by 550m to satisfy the edge requirement
@@ -85,14 +97,14 @@ fire_interiors <- st_buffer(fires, dist = -550)
 
 # ---- Parameters ----
 radii        <- c(100, 250, 500)
-strat_radius <- 100                      # scale used to define gradient bins
+strat_radius <- 250                      # scale used to define gradient bins
 bin_breaks   <- c(-Inf, 0, 0.10, 0.25, 0.50, 0.75, 0.99, Inf)
 bin_labels   <- c("0%", "0-10%", "10-25%", "25-50%", "50-75%", "75-99%", "100%")
 quota        <- setNames(rep(50, length(bin_labels)), bin_labels)  # max plots per bin, per fire
-quota["0"]   <- 50
+quota["0%"]   <- 25
 n_bg         <- 500                      # candidates across the whole fire interior
 n_edge       <- 1500                     # candidates near treatment boundaries
-edge_width   <- 300                      # m on either side of a treatment boundary
+edge_width   <- 250                      # m on either side of a treatment boundary
 min_dist     <- 1000
 ctrl_dist    <- 2000                     # m; controls drawn within this distance of a treatment
 
@@ -131,29 +143,51 @@ for (i in seq_len(nrow(fire_interiors))) {
   fire_geom <- st_geometry(fire)
 
   # Treatments near this fire (padding keeps the clip edge far from the interior)
-  box       <- st_as_sfc(st_bbox(st_buffer(fire_geom, 1000)))
-  trt_local <- st_intersection(flat, box)
-  has_trt   <- length(trt_local) > 0 && !all(st_is_empty(trt_local))
+ box <- st_as_sfc(st_bbox(st_buffer(fire_geom, 1000)))
 
-  # --- Candidate pool: background (near treatments) + points near treatment edges ---
-  if (has_trt) {
-    ctrl_zone <- st_buffer(st_union(trt_local), ctrl_dist) %>%
-      st_intersection(fire_geom)
-    bg_zone <- if (!all(st_is_empty(ctrl_zone))) ctrl_zone else fire_geom
-  } else {
-    bg_zone <- fire_geom   # no treatments in this fire; fall back to whole interior
-  }
-  pts <- st_sample(bg_zone, n_bg)
+ fire_id <- fire$Event_ID
+ 
+ trt_fire <- treatments_burn %>%
+  st_filter(box) %>%
+  filter(   
+    YEAR_COMP <= fire$Fire_Year         
+  ) %>%
+  # drop the fire's own perimeter record
+  filter(!(Trt_Type == "Wildfire" &
+           .data$OBJECTID == .env$fire_id))
 
-  if (has_trt) {
-    edge_zone <- st_buffer(st_boundary(trt_local), edge_width) %>%
-      st_intersection(fire_geom)
-    if (!all(st_is_empty(edge_zone))) pts <- c(pts, st_sample(edge_zone, n_edge))
-  }
-  if (length(pts) == 0) {
-    message("Fire ", i, " (", incid_name, "): skipped, no sample points")
-    next
-  }
+ trt_local <- trt_fire %>%
+  st_geometry() %>%
+  st_intersection(box) %>%
+  st_union()
+
+has_trt <- length(trt_local) > 0 && !all(st_is_empty(trt_local))
+
+# ---- Require burn treatments inside the fire interior ----
+min_trt_area <-1
+
+trt_in_fire <- if (has_trt) st_intersection(trt_local, fire_geom) else NULL
+trt_area    <- if (!is.null(trt_in_fire) && !all(st_is_empty(trt_in_fire))) {
+  sum(as.numeric(st_area(trt_in_fire)))
+} else 0
+
+if (trt_area < min_trt_area) {
+  message("Fire ", i, " (", incid_name, "): skipped, burn treatment area in interior = ",
+          round(trt_area), " m2")
+  next
+}
+
+ # --- Candidate pool: background (near treatments) + points near treatment edges ---
+ctrl_zone <- st_buffer(trt_local, ctrl_dist) %>% st_intersection(fire_geom)
+pts <- st_sample(ctrl_zone, n_bg)
+
+edge_zone <- st_buffer(st_boundary(trt_local), edge_width) %>% st_intersection(fire_geom)
+if (!all(st_is_empty(edge_zone))) pts <- c(pts, st_sample(edge_zone, n_edge))
+
+if (length(pts) == 0) {
+  message("Fire ", i, " (", incid_name, "): skipped, no sample points")
+  next
+}
 
   pool <- st_sf(geometry = pts) %>%
     mutate(
@@ -189,7 +223,7 @@ for (i in seq_len(nrow(fire_interiors))) {
   }
 
   # --- Quota-based selection: scarce (non-zero) bins first, zeros last ---
-  cands    <- cands %>% arrange(bin == "0", runif(n()))
+  cands    <- cands %>% arrange(bin == "0%", runif(n()))
   geom     <- st_geometry(cands)
   kept_idx <- integer(0)
   bin_n    <- setNames(rep(0, length(bin_labels)), bin_labels)
@@ -250,35 +284,17 @@ st_write(
   driver = "GPKG",
   delete_layer= TRUE
 )
-```
 
-# Update Fire Dataset 
-
-Several fires did not meet the requirements for plot selection. Here we update and save our fire dataset to exclude these fires.
-
-```{r}
-fires <- fires %>% 
-  dplyr::filter(Event_ID %in% unique(final_points$Event_ID))
+#Remove fires which didn't meet the TCC requirement from the fires dataset
+fires <- fires %>%
+  filter(!Incid_Name %in% c("ALKALI", "IMPACT AREA",
+                            "TEST CENTER", "IRON",
+                            "IRON LADIES"))
 
 st_write(
   obj = fires,
   dsn = "data/processed/fuels_analysis.gpkg",
   layer = "fires",
-  driver = "GPKG",
-  delete_layer= TRUE
-)
-```
-
-Also update the treatment dataset so it only includes treatments for these fires.
-
-```{r}
-treatments <- treatments %>%
-  st_filter(fires, .predicate = st_intersects)
-
-st_write(
-  obj = treatments,
-  dsn = "data/processed/fuels_analysis.gpkg",
-  layer = "treatments",
   driver = "GPKG",
   delete_layer= TRUE
 )
@@ -297,11 +313,11 @@ InForm (NIFC) was downloaded here: https://data-nifc.opendata.arcgis.com/dataset
 Two fires (Junkins and Lake Christine) have ignition points outside of the fire perimeters. The Junkins point of origin was thus gathered from this report: https://wildfiretoday.com/tag/junkins-fire/. The Lake Christine point of origin was approximated as the southern most point (while the southern most point may be slightly west of the actual origin, due to a change in wind direction it should be more accurate for approximating fire spread).
 
 ```{r occurrence}
-occurrence <- st_read("D:/Spatial_Data/InFORM_FireOccurrence_Public_1766480872051252493.gpkg") %>%
+occurrence <- st_read("D:/Spatial_Data/Fire/Origins/InFORM_FireOccurrence_Public_1766480872051252493.gpkg") %>%
   st_transform(target_crs) %>%
   mutate(FireDiscoveryDateTime = as.POSIXct(FireDiscoveryDateTime, tz = "UTC")) %>%
   filter(year(FireDiscoveryDateTime) >= 2010,
-         year(FireDiscoveryDateTime) <= 2024) %>%
+         year(FireDiscoveryDateTime) <= 2025) %>%
   mutate(occurrence_year = year(FireDiscoveryDateTime)) %>%
   mutate(IncidentName = toupper(IncidentName))%>%
   dplyr::select(occurrence_year, IncidentName)
@@ -337,9 +353,25 @@ lchristorigfin <- st_sf(
   IncidentName   = "LAKE CHRISTINE",
   SHAPE           = lchristorig
 )
+
+#Add Ferris by selecting southern most point
+ferriscoords <- fires %>%
+  filter(Incid_Name == "FERRIS") %>%
+  st_coordinates()
+ferrisy <- min(ferriscoords[ ,2]) #Minimum Y coordinate = southernmost
+ferrisorig <- ferriscoords[ferriscoords[, 2] == ferrisy, ]
+ferrisorig <- st_sfc( #make spatial object from list
+  st_point(c(ferrisorig[1], ferrisorig[2])),
+  crs = st_crs(fires)
+)
+ferrisorigfin <- st_sf(
+  occurrence_year = 2026,
+  IncidentName   = "FERRIS",
+  SHAPE           = ferrisorig
+)
 ####
 #Add our new origin points to our occurrence dataset
-occurrence <- rbind(occurrence, junkorigfin, lchristorigfin)
+occurrence <- rbind(occurrence, junkorigfin, lchristorigfin, ferrisorigfin)
 
 occurrence_in_fires <- st_join(
   occurrence,
@@ -390,7 +422,7 @@ First, filter points so that each point has a minimum of 10% forest cover prior 
 
 ```{r}
 #load points
-points <- st_read("data/processed/AllPoints/AllPoints1026.shp") %>%
+points <- st_read("data/processed/AllPoints/AllPoints1203.shp") %>%
   st_transform(crs(tcc))
 
 tcc <- as.numeric(tcc)
