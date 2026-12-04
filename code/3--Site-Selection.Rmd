@@ -83,23 +83,46 @@ treatments_burn <- treatments %>%
   st_make_valid()
 
 # Shrink the fires by 550m to satisfy the edge requirement
-# st_buffer with a negative value creates an inner buffer
 fire_interiors <- st_buffer(fires, dist = -550)
 
 # ---- Parameters ----
 radii        <- c(100, 250, 500)
-strat_radius <- 250                      # scale used to define gradient bins
+strat_radius <- 250
 bin_breaks   <- c(-Inf, 0, 0.10, 0.25, 0.50, 0.75, 0.99, Inf)
 bin_labels   <- c("0%", "0-10%", "10-25%", "25-50%", "50-75%", "75-99%", "100%")
-quota        <- setNames(rep(50, length(bin_labels)), bin_labels)  # max plots per bin, per fire
-quota["0%"]   <- 25
-n_bg         <- 500                      # candidates across the whole fire interior
-n_edge       <- 1500                     # candidates near treatment boundaries
-edge_width   <- 250                      # m on either side of a treatment boundary
+quota        <- setNames(rep(50, length(bin_labels)), bin_labels)
+quota["0%"]  <- 25
+n_bg         <- 500
+n_edge       <- 1500
+edge_width   <- 250
 min_dist     <- 1000
-ctrl_dist    <- 2000                     # m; controls drawn within this distance of a treatment
+ctrl_dist    <- 2000
+min_trt_area <- 1                        # m^2 of burn treatment required inside the interior
+
+burn_types  <- c("Wildfire", "Broadcast Burn")
+burn_window <- c(-Inf, 0)                # any year up to the fire year (offsets from Fire_Year)
 
 # ---- Helpers ----
+# Burn treatment geometry for ONE fire, excluding the fire's own perimeter
+burn_geom <- function(fire_row) {
+  fy      <- fire_row$Fire_Year
+  fire_id <- as.character(fire_row$Event_ID)
+  box     <- st_as_sfc(st_bbox(st_buffer(st_geometry(fire_row), 1000)))
+
+  trt_near <- treatments_burn %>% st_filter(box)
+
+  # fire's own record: same MTBS ID
+  is_self <- trt_near$Trt_Type == "Wildfire" & as.character(trt_near$OBJECTID) == fire_id
+  
+  x <- trt_near[!is_self, ] %>%
+    filter(Trt_Type %in% burn_types,
+           YEAR_COMP >= fy + burn_window[1],
+           YEAR_COMP <= fy + burn_window[2])
+
+  if (nrow(x) == 0) st_sfc(st_geometrycollection(), crs = st_crs(treatments_burn))
+  else st_union(x)
+}
+
 make_buffers <- function(pts, radii) {
   lapply(radii, function(r) st_buffer(pts, r) %>% mutate(buffer_radius = r)) %>%
     bind_rows()
@@ -121,6 +144,7 @@ add_prop_treated <- function(bufs, trt) {
 # ---- Per-fire loop ----
 final_points_list  <- vector("list", nrow(fire_interiors))
 final_buffers_list <- vector("list", nrow(fire_interiors))
+trt_by_fire        <- list()       # cached burn geometry, reused for the inside/outside split
 
 for (i in seq_len(nrow(fire_interiors))) {
 
@@ -133,52 +157,35 @@ for (i in seq_len(nrow(fire_interiors))) {
   }
   fire_geom <- st_geometry(fire)
 
-  # Treatments near this fire (padding keeps the clip edge far from the interior)
- box <- st_as_sfc(st_bbox(st_buffer(fire_geom, 1000)))
+  # Burn treatments for this fire (own perimeter removed, year rule applied)
+  trt_local <- burn_geom(fires[fires$Event_ID == fire$Event_ID, ])
+  trt_by_fire[[as.character(fire$Event_ID)]] <- trt_local
 
- fire_id <- fire$Event_ID
- 
- trt_fire <- treatments_burn %>%
-  st_filter(box) %>%
-  filter(   
-    YEAR_COMP <= fire$Fire_Year         
-  ) %>%
-  # drop the fire's own perimeter record
-  filter(!(Trt_Type == "Wildfire" &
-           .data$OBJECTID == .env$fire_id))
+  has_trt <- length(trt_local) > 0 && !all(st_is_empty(trt_local))
 
- trt_local <- trt_fire %>%
-  st_geometry() %>%
-  st_intersection(box) %>%
-  st_union()
+  # ---- Require burn treatments inside the fire interior ----
+  trt_in_fire <- if (has_trt) st_intersection(trt_local, fire_geom) else NULL
+  trt_area    <- if (!is.null(trt_in_fire) && !all(st_is_empty(trt_in_fire))) {
+    sum(as.numeric(st_area(trt_in_fire)))
+  } else 0
 
-has_trt <- length(trt_local) > 0 && !all(st_is_empty(trt_local))
+  if (trt_area < min_trt_area) {
+    message("Fire ", i, " (", incid_name, "): skipped, burn treatment area in interior = ",
+            round(trt_area), " m2")
+    next
+  }
 
-# ---- Require burn treatments inside the fire interior ----
-min_trt_area <-1
+  # --- Candidate pool: background (near treatments) + points near treatment edges ---
+  ctrl_zone <- st_buffer(trt_local, ctrl_dist) %>% st_intersection(fire_geom)
+  pts <- st_sample(ctrl_zone, n_bg)
 
-trt_in_fire <- if (has_trt) st_intersection(trt_local, fire_geom) else NULL
-trt_area    <- if (!is.null(trt_in_fire) && !all(st_is_empty(trt_in_fire))) {
-  sum(as.numeric(st_area(trt_in_fire)))
-} else 0
+  edge_zone <- st_buffer(st_boundary(trt_local), edge_width) %>% st_intersection(fire_geom)
+  if (!all(st_is_empty(edge_zone))) pts <- c(pts, st_sample(edge_zone, n_edge))
 
-if (trt_area < min_trt_area) {
-  message("Fire ", i, " (", incid_name, "): skipped, burn treatment area in interior = ",
-          round(trt_area), " m2")
-  next
-}
-
- # --- Candidate pool: background (near treatments) + points near treatment edges ---
-ctrl_zone <- st_buffer(trt_local, ctrl_dist) %>% st_intersection(fire_geom)
-pts <- st_sample(ctrl_zone, n_bg)
-
-edge_zone <- st_buffer(st_boundary(trt_local), edge_width) %>% st_intersection(fire_geom)
-if (!all(st_is_empty(edge_zone))) pts <- c(pts, st_sample(edge_zone, n_edge))
-
-if (length(pts) == 0) {
-  message("Fire ", i, " (", incid_name, "): skipped, no sample points")
-  next
-}
+  if (length(pts) == 0) {
+    message("Fire ", i, " (", incid_name, "): skipped, no sample points")
+    next
+  }
 
   pool <- st_sf(geometry = pts) %>%
     mutate(
@@ -238,36 +245,65 @@ if (length(pts) == 0) {
 
 # ---- Combine ----
 final_points <- bind_rows(final_points_list)
-all_buffers  <- bind_rows(final_buffers_list) %>% mutate(Plot_ID = paste0(substr(Incid_Name, 1, 4), "_", row_number(), "_", buffer_radius))
+all_buffers  <- bind_rows(final_buffers_list) %>%
+  mutate(Plot_ID = paste0(substr(Incid_Name, 1, 4), "_", row_number(), "_", buffer_radius))
+
+# ---- Inside / outside burned area within each plot buffer ----
+all_buffers <- all_buffers %>%
+  rename(Radius = buffer_radius) %>%
+  select(Event_ID, Incid_Name, Fire_Year, Radius, Plot_ID) %>%
+  st_make_valid()
+all_buffers$buf_area <- as.numeric(st_area(all_buffers))
+
+split_fire <- function(b) {
+  g <- trt_by_fire[[as.character(b$Event_ID[1])]]    # same geometry used for selection
+
+  if (is.null(g) || all(st_is_empty(g))) {
+    return(list(inside = b[0, ], outside = b))
+  }
+
+  inside  <- suppressWarnings(st_intersection(b, g))
+  outside <- suppressWarnings(st_difference(b, g))
+
+  fix <- function(x) {
+    x <- x[!st_is_empty(x), ]
+    x <- st_collection_extract(x, "POLYGON")         # drop stray lines/points from clipping
+    x$area_m2        <- as.numeric(st_area(x))
+    x$prop_of_buffer <- x$area_m2 / x$buf_area
+    x
+  }
+  list(inside = fix(inside), outside = fix(outside))
+}
+
+res_split <- all_buffers %>% group_split(Event_ID) %>% lapply(split_fire)
+
+buffers_treated   <- bind_rows(lapply(res_split, `[[`, "inside"))    # inside burned area
+buffers_untreated <- bind_rows(lapply(res_split, `[[`, "outside"))   # outside burned area
 ```
 
 ## Summary statistics
 
 ```{r}
-all_buffers %>%
-  st_drop_geometry() %>%
-  ggplot(aes(prop_treated)) +
-  geom_histogram(bins = 20) +
-  facet_wrap(~buffer_radius)
-
-# plots per fire x bin at the stratification scale
-final_points %>%
-  st_drop_geometry() %>%
-  count(Incid_Name, bin) %>%
-  pivot_wider(names_from = bin, values_from = n, values_fill = 0)
-
-final_points %>%
-  st_drop_geometry() %>%
-  count(Incid_Name)
+# all_buffers %>%
+#   st_drop_geometry() %>%
+#   ggplot(aes(prop_treated)) +
+#   geom_histogram(bins = 20) +
+#   facet_wrap(~Radius)
+# 
+# # plots per fire x bin at the stratification scale
+# final_points %>%
+#   st_drop_geometry() %>%
+#   count(Incid_Name, bin) %>%
+#   pivot_wider(names_from = bin, values_from = n, values_fill = 0)
+# 
+# final_points %>%
+#   st_drop_geometry() %>%
+#   count(Incid_Name)
 ```
  
 ## Save object
 
 ```{r}
-all_buffers <- all_buffers %>%
-  rename(Radius = buffer_radius) %>%
-  select(Event_ID, Incid_Name, Fire_Year, Radius, Plot_ID)
-
 st_write(
   obj = all_buffers,
   dsn = "data/processed/fuels_analysis.gpkg",
@@ -276,6 +312,25 @@ st_write(
   delete_layer= TRUE
 )
 
+st_write(
+  obj = buffers_treated,
+  dsn = "data/processed/fuels_analysis.gpkg",
+  layer = "all_plots_treated",
+  driver = "GPKG",
+  delete_layer= TRUE
+)
+
+st_write(
+  obj = buffers_untreated,
+  dsn = "data/processed/fuels_analysis.gpkg",
+  layer = "all_plots_untreated",
+  driver = "GPKG",
+  delete_layer= TRUE
+)
+```
+
+
+```{r}
 #Remove fires which didn't meet the TCC requirement from the fires dataset
 fires <- fires %>%
   filter(!Incid_Name %in% c("ALKALI", "IMPACT AREA",
@@ -456,16 +511,9 @@ label_fire <- function(fire_row, pts_fire) {
   trt_near <- treatments %>% st_filter(box)
   trt_near$.rid <- seq_len(nrow(trt_near))
 
-  # --- drop the fire's own perimeter (any Wildfire polygon covering >90% of it) ---
-  wf <- trt_near %>% filter(Trt_Type == "Wildfire")
-  self_ids <- integer(0)
-  if (nrow(wf) > 0) {
-    ovl <- vapply(seq_len(nrow(wf)), function(j) {
-      a <- suppressWarnings(st_intersection(st_geometry(wf)[j], fire_full))
-      if (length(a) == 0) 0 else sum(as.numeric(st_area(a))) / fire_area
-    }, numeric(1))
-    self_ids <- wf$.rid[ovl > 0.9]
-  }
+  # --- drop the fire's own perimeter ---
+  self_ids <- trt_near$.rid[trt_near$Trt_Type == "Wildfire" &
+                            as.character(trt_near$OBJECTID) == as.character(fire_row$Event_ID)]
 
   # --- per-class treatment geometry for this fire, with year windows ---
   class_geom <- lapply(names(trt_classes), function(cls) {
