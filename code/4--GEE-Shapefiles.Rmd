@@ -26,11 +26,11 @@ library(here)
 # Load MTBS
 
 ```{r mtbs}
-# Using perimeter data for 1984-2024
-mtbs <- st_read("D:/Spatial_Data/mtbs_perimeter_data/mtbs_perims_DD.shp", quiet = TRUE) %>% 
+# Using perimeter data for 1984-2026
+mtbs <- st_read("D:/Spatial_Data/Fire/MTBS/mtbs_perimeter_data/mtbs_perims_DD.shp", quiet = TRUE) %>% 
   st_transform("EPSG:26913") %>% 
-  mutate(Ig_Date = as.Date(Ig_Date), Fire_Year = year(Ig_Date)) %>%  
-  filter(Incid_Type=="Wildfire") %>%
+  mutate(Ig_Date = as.Date(ig_date), Fire_Year = year(ig_date)) %>%  
+  filter(incid_type=="Wildfire") %>%
   st_make_valid()
 ```
 
@@ -41,7 +41,7 @@ Primary Fires
 fires <- st_read(here("data", "processed", "fuels_analysis.gpkg"), layer = "fires", quiet = TRUE)
 
 primary_fires <- mtbs %>%
-  filter(Event_ID %in% fires$Event_ID)
+  filter(event_id %in% fires$event_id)
 ```
 
 Treatment Fires
@@ -49,7 +49,7 @@ Treatment Fires
 treatments <- st_read(here("data", "processed", "fuels_analysis.gpkg"), layer = "treatments", quiet = TRUE)
 
 treatment_fires <- mtbs %>%
-  filter(Event_ID %in% treatments$OBJECTID)
+  filter(event_id %in% treatments$OBJECTID)
 ```
 
 # Prepare for GEE and Save
@@ -60,7 +60,7 @@ primary_fires %>%
   mutate(Start_Day=min(lubridate::yday(date))-14) %>% # set first possible date 
   mutate(End_Day=max(lubridate::yday(date))+14) %>% # set last possible date 
   mutate(Fire_Year=year(date)) %>%
-  mutate(Fire_Year=as.character(Fire_Year), Fire_ID=Event_ID) %>% # create variables with column names used in Parks code
+  mutate(Fire_Year=as.character(Fire_Year), Fire_ID=event_id) %>% # create variables with column names used in Parks code
   dplyr::select(Fire_ID, Fire_Year, Start_Day, End_Day) %>% # include only Fire ID, Fire Year, Start Day and End Day columns in dataset
   st_write(here("data", "processed", "GEE", "primary_fires_GEE.shp"), delete_dsn = TRUE, quiet = TRUE)
 
@@ -69,7 +69,7 @@ treatment_fires %>%
   mutate(Start_Day=min(lubridate::yday(date))-14) %>% # set first possible date 
   mutate(End_Day=max(lubridate::yday(date))+14) %>% # set last possible date 
   mutate(Fire_Year=year(date)) %>%
-  mutate(Fire_Year=as.character(Fire_Year), Fire_ID=Event_ID) %>% # create variables with column names used in Parks code
+  mutate(Fire_Year=as.character(Fire_Year), Fire_ID=event_id) %>% # create variables with column names used in Parks code
   dplyr::select(Fire_ID, Fire_Year, Start_Day, End_Day) %>% # include only Fire ID, Fire Year, Start Day and End Day columns in dataset
   st_write(here("data", "processed", "GEE", "treatment_fires_GEE.shp"), delete_dsn = TRUE, quiet = TRUE)
 ```
