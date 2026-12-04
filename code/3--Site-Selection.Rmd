@@ -71,19 +71,6 @@ treatments <- treatments %>%
     ACTIVITY %in% "Broadcast Burn" ~ "Broadcast Burn",
     ACTIVITY %in% c("Pile Fuels", "Mastication", "Manual", "Mulching", "Mechanical", "Lop and Scatter", "Chemical") ~ "Rearrangement"
   ))
-
-treatments_burn <- treatments %>%
-  filter(Trt_Type %in% c("Wildfire", "Broadcast Burn")) %>%
-  st_make_valid()
-flat_burn <- st_union(treatments_burn)
-
-treatments_remo <- treatments %>%
-  filter(Trt_Type == "Removal")
-flat_remo <- st_union(treatments_remo)
-
-treatments_rear <- treatments %>%
-  filter(Trt_Type == "Rearrangement")
-flat_rear <- st_union(treatments_rear)
 ```
 
 # Plot Selection
@@ -91,6 +78,10 @@ flat_rear <- st_union(treatments_rear)
 Candidate plot centers are generated within each fire interior (excluding a 550 m edge buffer). Candidates are retained if mean TCC is at least 10% at all buffer scales, then stratified into bins of proportion treated area at the 100 m scale. Plots are selected per fire up to a fixed quota per bin, subject to a 1000 m minimum spacing between plot centers.
 
 ```{r}
+treatments_burn <- treatments %>%
+  filter(Trt_Type %in% c("Wildfire", "Broadcast Burn")) %>%
+  st_make_valid()
+
 # Shrink the fires by 550m to satisfy the edge requirement
 # st_buffer with a negative value creates an inner buffer
 fire_interiors <- st_buffer(fires, dist = -550)
@@ -433,205 +424,241 @@ points$tcc <- terra::extract(tcc, vect(points))[, 2]
 points <- points %>%
   filter(tcc >= 10) %>%
   st_transform(target_crs)
+
+
 ```
 
 Label each point as treated or untreated. 
 
 ```{r}
-burn_treated <- treatments %>%
-  filter(Trt_Type %in% c("Broadcast Burn", "Wildfire"))
-flat_br <- st_union(burn_treated)
+trt_classes <- list(
+  burn = c("Broadcast Burn", "Wildfire"),
+  remo = "Removal",
+  rear = "Rearrangement"
+)
 
-#label treated points
-spiltmilk1 <- st_intersects(points, flat_br, sparse = FALSE)
-points$is_treated <- rowSums(spiltmilk1) > 0
+fire_interiors2 <- st_buffer(fires, dist = -50)   # used for the 50 m perimeter filter
+
+trt_window <- list(
+  burn = c(-Inf, 0),
+  remo = c(-Inf, 0),
+  rear = c(-Inf, 0)
+)
+
+treatments <- st_make_valid(treatments)
+
+label_fire <- function(fire_row, pts_fire) {
+  fy        <- fire_row$Fire_Year
+  fire_full <- st_geometry(fire_row)                 # unbuffered perimeter
+  fire_area <- as.numeric(st_area(fire_full))
+  box       <- st_as_sfc(st_bbox(st_buffer(fire_full, 1000)))
+
+  trt_near <- treatments %>% st_filter(box)
+  trt_near$.rid <- seq_len(nrow(trt_near))
+
+  # --- drop the fire's own perimeter (any Wildfire polygon covering >90% of it) ---
+  wf <- trt_near %>% filter(Trt_Type == "Wildfire")
+  self_ids <- integer(0)
+  if (nrow(wf) > 0) {
+    ovl <- vapply(seq_len(nrow(wf)), function(j) {
+      a <- suppressWarnings(st_intersection(st_geometry(wf)[j], fire_full))
+      if (length(a) == 0) 0 else sum(as.numeric(st_area(a))) / fire_area
+    }, numeric(1))
+    self_ids <- wf$.rid[ovl > 0.9]
+  }
+
+  # --- per-class treatment geometry for this fire, with year windows ---
+  class_geom <- lapply(names(trt_classes), function(cls) {
+    w <- trt_window[[cls]]
+    x <- trt_near %>%
+      filter(!.rid %in% self_ids,
+             Trt_Type %in% trt_classes[[cls]],
+             YEAR_COMP >= fy + w[1],
+             YEAR_COMP <= fy + w[2])
+    if (nrow(x) == 0) st_sfc(st_geometrycollection(), crs = st_crs(treatments))
+    else st_union(x)
+  }) %>% setNames(names(trt_classes))
+
+  hit <- function(g) if (all(st_is_empty(g))) rep(FALSE, nrow(pts_fire))
+                     else lengths(st_intersects(pts_fire, g)) > 0
+
+  for (cls in names(trt_classes)) pts_fire[[paste0("trt_", cls)]] <- hit(class_geom[[cls]])
+
+  flags <- st_drop_geometry(pts_fire)[paste0("trt_", names(trt_classes))]
+  pts_fire$trt_any <- rowSums(flags) > 0
+
+  # Pure exposure: in this class and in no other class
+  for (cls in names(trt_classes)) {
+    others <- setdiff(names(trt_classes), cls)
+    pts_fire[[paste0("pure_", cls)]] <-
+      pts_fire[[paste0("trt_", cls)]] &
+      rowSums(flags[paste0("trt_", others)]) == 0
+  }
+
+  all_geom <- st_union(do.call(c, class_geom))     # all valid treatments for this fire
+  list(points = pts_fire, all = all_geom)
+}
+
+# ---- Run for every fire ----
+pts_by_fire <- points %>% group_split(Event_ID)
+res <- lapply(pts_by_fire, function(p) {
+  label_fire(fires %>% filter(Event_ID == p$Event_ID[1]), p)
+})
+
+points   <- bind_rows(lapply(res, `[[`, "points"))
+fire_trt <- setNames(lapply(res, `[[`, "all"),
+                     vapply(pts_by_fire, function(p) as.character(p$Event_ID[1]), ""))
+
+# Sanity check: share of points flagged per fire, per class
+points %>% st_drop_geometry() %>%
+  group_by(Incid_Name) %>%
+  summarise(across(c(trt_burn, trt_remo, trt_rear, trt_any), mean), .groups = "drop")
 ```
 
 Identify entering, exiting, and control transect origins.
 
 ```{r}
-#identify the treatment progression transects
-valid_origins <- points %>%
-  st_drop_geometry() %>%
-  group_by(Incid_Name, Bearing) %>% 
-  arrange(ORIG_LEN, .by_group = TRUE) %>% #arrange sequentially, by length from origin within each fire along each line
-  mutate(
-    # Count how many of the NEXT 5 points are treated
-    sum_next_5 = roll_sum(as.numeric(is_treated), n = 5, align = "left", fill = NA),
-    # Get the sum of the 5 points AFTER those (points 6-10)
-    sum_after_5 = lead(sum_next_5, 5),
-    # Identify transects where all 10 points are not treated
-    sum_next_10 = roll_sum(as.numeric(is_treated), n = 10, align = "left", fill = NA)
-  ) %>%
-  filter(
-    (sum_next_5 == 5 & sum_after_5 == 0) | # 5 IN then 5 OUT
-    (sum_next_5 == 0 & sum_after_5 == 5) |  # 5 OUT then 5 IN
-    (sum_next_10 == 0) #Control
-  ) %>%
-  mutate(type = case_when(
-    sum_next_5 == 5 & sum_after_5 == 0 ~ "exiting",
-    sum_next_5 == 0 & sum_after_5 == 5 ~ "entering",
-    sum_next_10 == 0 ~ "control"
-  )) %>%
-  ungroup()
+find_origins <- function(points, cls) {
+  
+  points %>%
+    st_drop_geometry() %>%
+    mutate(in_cls = .data[[paste0("pure_", cls)]]) %>%
+    group_by(Event_ID, ORIG_FID) %>%
+    arrange(ORIG_LEN, .by_group = TRUE) %>%
+    mutate(
+      cls5       = roll_sum(as.numeric(in_cls),  5,  align = "left", fill = NA),
+      any5       = roll_sum(as.numeric(trt_any), 5,  align = "left", fill = NA),
+      cls5_after = lead(cls5, 5),
+      any5_after = lead(any5, 5),
+      any10      = roll_sum(as.numeric(trt_any), 10, align = "left", fill = NA)
+    ) %>%
+    filter(
+      (cls5 == 5 & any5_after == 0) |   # 5 in class, then 5 clear of ALL types
+      (any5 == 0 & cls5_after == 5) |   # 5 clear of ALL types, then 5 in class
+      (any10 == 0)                       # control: no treatment of any type
+    ) %>%
+    mutate(type = case_when(
+      cls5 == 5 & any5_after == 0 ~ "exiting",
+      any5 == 0 & cls5_after == 5 ~ "entering",
+      any10 == 0                  ~ "control"
+    )) %>%
+    ungroup()
+}
 ```
 
-Filter points to only those with valid origins.
-
 ```{r}
-# Order points and index within each radial
-pts <- points %>%
-  arrange(Event_ID, ORIG_FID, ORIG_SEQ) %>%
-  group_by(Event_ID, ORIG_FID) %>%
-  mutate(row = row_number()) %>%
-  ungroup()
+build_transects <- function(cls) {
 
-# Get the origin row index for each valid origin
-origins <- pts %>%
-  inner_join(valid_origins,
-            dplyr::select(Event_ID, ORIG_FID, ORIG_SEQ, type),
-            by = c("Event_ID", "ORIG_FID", "ORIG_SEQ")) %>%
-  dplyr::select(Event_ID, ORIG_FID, origin_row = row, type) %>%
-  st_drop_geometry()
+  valid_origins <- find_origins(points, cls)
 
-# Keep origin + next 9 points (10 total)
-transect_pts <- pts %>%
-  inner_join(
-    origins %>% mutate(origin_end = origin_row + 9),
-    by = join_by(Event_ID, ORIG_FID, between(row, origin_row, origin_end))
-  ) %>%                                              
-  group_by(Event_ID, ORIG_FID, origin_row, type) %>%
-  filter(
-    n() == 10,
-    (max(ORIG_SEQ) - min(ORIG_SEQ)) == 9,
-    n_distinct(ORIG_SEQ) == 10
-  ) %>%
-  mutate(Point_ID = row_number()) %>%
-  ungroup()
-```
+  # --- index points and pull origin + next 9 ---
+  pts <- points %>%
+    arrange(Event_ID, ORIG_FID, ORIG_SEQ) %>%
+    group_by(Event_ID, ORIG_FID) %>%
+    mutate(row = row_number()) %>%
+    ungroup()
 
-## Filter for Spacing
+  origins <- pts %>%
+    st_drop_geometry() %>%
+    inner_join(valid_origins %>% dplyr::select(Event_ID, ORIG_FID, ORIG_SEQ, type),
+               by = c("Event_ID", "ORIG_FID", "ORIG_SEQ")) %>%
+    dplyr::select(Event_ID, ORIG_FID, origin_row = row, type)
 
-Make transects into line objects and enforce spacing rules. Prioritize selecting treatment transects (entering/exiting) before controls during spacing.
+  transect_pts <- pts %>%
+    inner_join(origins %>% mutate(origin_end = origin_row + 9),
+               by = join_by(Event_ID, ORIG_FID, between(row, origin_row, origin_end))) %>%
+    group_by(Event_ID, ORIG_FID, origin_row, type) %>%
+    filter(n() == 10,
+           (max(ORIG_SEQ) - min(ORIG_SEQ)) == 9,
+           n_distinct(ORIG_SEQ) == 10) %>%
+    mutate(Point_ID = row_number()) %>%
+    ungroup() %>%
+    group_by(Event_ID, Incid_Name, ORIG_FID, origin_row, type) %>%
+    mutate(Transect_ID = cur_group_id()) %>%
+    ungroup()
 
-```{r}
-transect_pts <- transect_pts %>%
-  group_by(Event_ID, Incid_Name, ORIG_FID, origin_row, type) %>%
-  mutate(Transect_ID = cur_group_id()) %>%
-  ungroup()
+  transect_lines <- transect_pts %>%
+    arrange(Event_ID, Incid_Name, ORIG_FID, Transect_ID, ORIG_SEQ) %>%
+    group_by(Transect_ID, Event_ID, Incid_Name, ORIG_FID) %>%
+    summarize(geometry = st_cast(st_combine(geometry), "LINESTRING"),
+              type = first(type), .groups = "drop") %>%
+    mutate(treatment = type != "control") %>%
+    st_filter(fire_interiors2, .predicate = st_within)   # 50 m from perimeter
 
-transect_lines <- transect_pts %>% #this takes awhile
-  arrange(Event_ID, Incid_Name, ORIG_FID, Transect_ID, ORIG_SEQ) %>%
-  group_by(Transect_ID, Event_ID, Incid_Name, ORIG_FID) %>%
-  summarize(geometry = st_cast(st_combine(geometry), "LINESTRING"),
-            type = first(type),
-            .groups = "drop") 
-
-#Treatment transects should be prioritized in selection, which can be done by ordering them first. Use type column to create treated column then arrange.
-
-transect_lines <- transect_lines %>% 
-  mutate(treatment = ifelse(type == "control", FALSE, TRUE)) %>%
-  arrange(desc(treatment))
-
-#Remove transect lines within 50m of fire perimeter to avoid effects of fire suppression
-fire_interiors2 <- st_buffer(fires, dist = -50)
-transect_lines <- transect_lines %>%
-  st_filter(fire_interiors2, .predicate = st_within)
-
-# Enforce 500m spacing between transect lines
-keep_indices <- c()
-remaining_indices <- 1:nrow(transect_lines)
-
-while (length(remaining_indices) > 0) {
-  # Pick the first (highest priority) line remaining
-  current_idx <- remaining_indices[1]
-  keep_indices <- c(keep_indices, current_idx)
+  # --- controls must be >500 m from ALL treatments, <=2000 m from one ---
+  ctrl <- transect_lines %>%
+    filter(!treatment) %>%
+    group_split(Event_ID) %>%
+    lapply(function(l) {
+      g <- fire_trt[[as.character(l$Event_ID[1])]]
+      if (is.null(g) || all(st_is_empty(g))) return(l[0, ])   # no treatments in fire
+      l %>%
+        st_filter(st_buffer(g, 500),  .predicate = st_disjoint) %>%
+        st_filter(st_buffer(g, 2000), .predicate = st_intersects)
+    }) %>%
+    bind_rows()
   
-  # Find all lines within 500m of this line
-  too_close <- st_is_within_distance(transect_lines[current_idx, ], 
-                                    transect_lines[remaining_indices, ], 
-                                    dist = 500)[[1]]
-  
-  # Remove the current line and all "too close" lines from the pool
-  remaining_indices <- remaining_indices[-too_close]
+    transect_lines <- bind_rows(filter(transect_lines, treatment), ctrl) %>%
+    arrange(desc(treatment))   # treated first, so they win the spacing step
+
+  # --- 500 m spacing (treated get priority) ---
+  keep <- c(); remaining <- seq_len(nrow(transect_lines))
+  while (length(remaining) > 0) {
+    cur <- remaining[1]; keep <- c(keep, cur)
+    too_close <- st_is_within_distance(transect_lines[cur, ],
+                                       transect_lines[remaining,], dist = 500)[[1]]
+    remaining <- remaining[-too_close]
+  }
+  thinned <- transect_lines[keep, ]
+
+  # --- balance controls to treated within each fire ---
+  balanced <- thinned %>%
+    group_by(Event_ID) %>%
+    group_modify(~ {
+      trt <- filter(.x, treatment)
+      ctl <- filter(.x, !treatment)
+      bind_rows(trt, slice_sample(ctl, n = min(nrow(ctl), nrow(trt))))
+    }) %>%
+    ungroup()
+
+  # --- add points back ---
+  transect_pts %>%
+    semi_join(st_drop_geometry(balanced), by = c("Event_ID", "ORIG_FID", "Transect_ID")) %>%
+    mutate(Transect_ID = paste0(substr(Incid_Name, 1, 4), "_", Transect_ID, "_", cls)) %>%
+    rename(Type = type, Point_Num = Point_ID) %>%
+    dplyr::select(Event_ID, Incid_Name, Fire_Year, Transect_ID, Point_Num, Type)
 }
 
-# Filter the original dataset
-thinned_transects <- transect_lines[keep_indices, ]
-```
-
-Filter control transects to equal the number of treatment transects.
-
-```{r}
-# Buffer treatments at both distances
-treatments_buffered_500  <- st_buffer(flat, dist = 500)
-treatments_buffered_2500 <- st_buffer(flat, dist = 2000)
-
-# Treated transects stay as they are
-treated_yes <- thinned_transects %>% 
-  filter(treatment == TRUE)
-
-# Controls: >500 m AND <=2500 m from any treatment
-treated_no_filtered <- thinned_transects %>% 
-  filter(treatment == FALSE) %>%
-  st_filter(treatments_buffered_500,  .predicate = st_disjoint) %>%  # not within 500 m
-  st_filter(treatments_buffered_2500, .predicate = st_intersects)    # within 2500 m
-
-  #Combine them back into one object
-thinned_transects <- bind_rows(treated_yes, treated_no_filtered)
-
-#Randomly select control transects to equal the number of treatment transects
-
-balanced_transects <- thinned_transects %>%
-  # 1. Group by the fire ID and the treatment status
-  group_by(Event_ID) %>%
-  group_modify(~ {
-    # Count how many treatment transects exist in this specific fire
-    n_treated <- round(sum(.x$treatment == TRUE))
-    
-    # Separate the treated and control groups for this fire
-    treated_rows <- .x %>% filter(treatment == TRUE)
-    control_rows <- .x %>% filter(treatment == FALSE)
-    
-    # 2. Randomly sample from controls to match n_treated
-    # Use pmin to avoid errors if a fire has fewer controls than treated lines
-    sampled_controls <- control_rows %>%
-      slice_sample(n = pmin(nrow(control_rows), n_treated))
-    
-    # 3. Combine them back for this fire
-    bind_rows(treated_rows, sampled_controls)
-  }) %>%
-  ungroup()
-
-SumStatsTransects <- balanced_transects %>%
-  arrange(Incid_Name) %>%
-  group_by(Incid_Name, type) %>%
-  summarize(n = n()) %>%
-  st_drop_geometry()
-SumStatsTransects
-```
-
-Add points back to transects now that they are thinned.
-
-```{r}
-transects_final <- transect_pts %>%
-  semi_join(balanced_transects %>% st_drop_geometry(), 
-            by = c("Event_ID", "ORIG_FID", "Transect_ID")) %>%
-  mutate(Transect_ID = paste0(substr(Incid_Name, 1, 4), "_", Transect_ID)) %>%
-  rename(Type = type,
-         Point_Num = Point_ID) %>%
-  dplyr::select(Event_ID, Incid_Name, Fire_Year, Transect_ID, Point_Num, Type)
+transects_final <- lapply(names(trt_classes), build_transects) %>%
+  setNames(names(trt_classes))
+# transects_final$burn, $remo, $rear
 ```
 
 ## Save object in GPKG
 
 ```{r}
 st_write(
-  obj = transects_final,
-  dsn = "data/processed/fuels_analysis.gpkg",
-  layer = "transects_selected",
-  driver = "GPKG",
-  delete_layer= TRUE
+  obj          = transects_final$burn,
+  dsn          = "data/processed/fuels_analysis.gpkg",
+  layer        = "transects_selected_burn",
+  driver       = "GPKG",
+  delete_layer = TRUE
+)
+
+st_write(
+  obj          = transects_final$remo,
+  dsn          = "data/processed/fuels_analysis.gpkg",
+  layer        = "transects_selected_remo",
+  driver       = "GPKG",
+  delete_layer = TRUE
+)
+
+st_write(
+  obj          = transects_final$rear,
+  dsn          = "data/processed/fuels_analysis.gpkg",
+  layer        = "transects_selected_rear",
+  driver       = "GPKG",
+  delete_layer = TRUE
 )
 ```
 
