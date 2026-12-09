@@ -41,7 +41,7 @@ Primary Fires
 fires <- st_read(here("data", "processed", "fuels_analysis.gpkg"), layer = "fires", quiet = TRUE)
 
 primary_fires <- mtbs %>%
-  filter(event_id %in% fires$event_id)
+  filter(event_id %in% fires$Event_ID)
 ```
 
 Treatment Fires
@@ -72,5 +72,40 @@ treatment_fires %>%
   mutate(Fire_Year=as.character(Fire_Year), Fire_ID=event_id) %>% # create variables with column names used in Parks code
   dplyr::select(Fire_ID, Fire_Year, Start_Day, End_Day) %>% # include only Fire ID, Fire Year, Start Day and End Day columns in dataset
   st_write(here("data", "processed", "GEE", "treatment_fires_GEE.shp"), delete_dsn = TRUE, quiet = TRUE)
+```
+
+Subset to only "new" fires that don't yet have a burn severity raster.
+
+```{r}
+rdnbr_dir <- here("data", "processed", "GEE", "FireSeverity", "RdNBR")
+
+done_ids <- list.files(rdnbr_dir, pattern = "_rdnbr\\.tif$", ignore.case = TRUE) %>%
+  tools::file_path_sans_ext() %>%
+  sub("_rdnbr$", "", ., ignore.case = TRUE)
+
+subset_missing <- function(name) {
+  shp <- st_read(here("data", "processed", "GEE", paste0(name, ".shp")), quiet = TRUE)
+  missing <- shp %>% filter(!Fire_ID %in% done_ids)
+
+  message(name, ": ", nrow(missing), " of ", nrow(shp), " fires missing")
+  print(sort(missing$Fire_ID))
+
+  if (nrow(missing) > 0) {
+    st_write(missing, here("data", "processed", "GEE", paste0(name, "_missing.shp")),
+             delete_dsn = TRUE, quiet = TRUE)
+  }
+  invisible(missing)
+}
+
+primary_missing   <- subset_missing("primary_fires_GEE")
+treatment_missing <- subset_missing("treatment_fires_GEE")
+
+st_write(primary_missing,
+         here("data", "processed", "GEE", "primary_fires_GEE_missing.shp"),
+         delete_dsn = TRUE, quiet = TRUE)
+
+st_write(treatment_missing,
+         here("data", "processed", "GEE", "treatment_fires_GEE_missing.shp"),
+         delete_dsn = TRUE, quiet = TRUE)
 ```
 

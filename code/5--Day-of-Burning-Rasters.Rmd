@@ -66,37 +66,68 @@ Requires CBI Rasters Created in GEE (https://code.earthengine.google.com/)
 for (j in unique(fires$Fire_ID)){ #for each unique fire_id, call it j
   if(!file.exists(here("data", "processed", "DOB",  paste0(j, "_DOB.tif")))){ #if the day of burning file does not already exist
     basegrid <- rast(here("data", "processed", "GEE", "FireSeverity", "CBI", paste0(j, "_CBI_bc.tif")))  #load the cbi raster created in GEE
-    basegrid[] <- 1 # replace all values with 0 - ask Sarah if I did this or her, why 1? try also 0
+    basegrid[] <- 1 # replace all values with 0 
     
     perimeter <- fires[fires$Fire_ID == j, ] #index fires to the jth fire id, and keep all the columns
     
     #1.1 Add start and end dates using WFIGS or MTBS (if outside WFIGS years, complete data starting 2021)
-    if(perimeter$Fire_Year %in% 2021:2024){ 
-      centroidj<- st_centroid(perimeter) 
-      wfigsj <- wfigs %>% filter(YEAR == perimeter$Fire_Year) #filter wfigs to the year of the fire
-      wfigsj <- st_join(centroidj, wfigsj, join = st_within, left = FALSE) #find centroidj within wfigs and return only rows from centroidj that match, with all columns and centroid geometry
-      perimeter <- perimeter %>%  
-        mutate(STARTDATE=as.Date(paste( wfigsj$YEAR, wfigsj$STARTMONTH, wfigsj$STARTDAY, sep="-"))) %>% 
-        mutate(ENDDATE=as.Date(paste(year(wfigsj$attr_ContainmentDateTime), month(wfigsj$attr_ContainmentDateTime), day(wfigsj$attr_ContainmentDateTime), sep="-") )) #add the start date and end date to our perimeter object from wfigs
-    }else{ #if NOT a 2021-2024 fire
-      wfigsj <- wfigs %>% st_drop_geometry() %>% summarize(start=min(as.numeric(start.doy), na.rm=T), end=max(as.numeric(contain.doy), na.rm=T)) #take the range of fire start/contain dates within the wfigs dataset
-      perimeter <- perimeter %>%  
-        mutate(STARTDATE=as.Date(paste(perimeter$Fire_Year, perimeter$Fire_Month, perimeter$Fire_Day, sep="-"))) %>% 
-        mutate(ENDDATE=365) # why take min and max from wfigs if not used? how does 365 work if other dates are formatted differently?
-    }
-    
+    if (perimeter$Fire_Year %in% 2021:2026) {
+  centroidj <- st_centroid(perimeter)
+  wfigsj <- wfigs %>% filter(YEAR == perimeter$Fire_Year)
+  wfigsj <- st_join(centroidj, wfigsj, join = st_within, left = FALSE)
+
+  if (nrow(wfigsj) > 0) {
+    w1 <- wfigsj[1, ]
+    start_dt <- as.Date(paste(w1$YEAR, w1$STARTMONTH, w1$STARTDAY, sep = "-"))
+    end_dt <- as.Date(w1$attr_ContainmentDateTime)
+  } else {
+    warning("No WFIGS match for Fire_ID ", j, "; falling back to fire ignition date.")
+    start_dt <- as.Date(paste(perimeter$Fire_Year, perimeter$Fire_Month, perimeter$Fire_Day, sep = "-"))
+    end_dt <- as.Date(paste0(perimeter$Fire_Year, "-12-31"))
+  }
+
+  perimeter <- perimeter %>%
+    mutate(STARTDATE = start_dt, ENDDATE = end_dt)
+} else {
+  perimeter <- perimeter %>%
+    mutate(
+      STARTDATE = as.Date(paste(perimeter$Fire_Year, perimeter$Fire_Month, perimeter$Fire_Day, sep = "-")),
+      ENDDATE = as.Date(paste0(perimeter$Fire_Year, "-12-31"))
+    )
+}
     perimeter <- terra::project(vect(perimeter), crs(basegrid))
     
     # 1.2 Process hotspots. Here we assume FIRMs ------------------------------
-    modis_hotspots <- read.csv(here("data", "raw", "Fire", "MODIS", "modis", perimeter$Fire_Year, paste0("modis_", perimeter$Fire_Year, "_United_States.csv")))
-    if(perimeter$Fire_Year %in% 2012:2024){
-      viirs_hotspots <- read.csv(here("data", "raw", "Fire", "VIIRS", "viirs-snpp", perimeter$Fire_Year, paste0("viirs-snpp_", perimeter$Fire_Year, "_United_States.csv")))
-    
-      names(viirs_hotspots) <- names(modis_hotspots)
-      hotspots  <- rbind(modis_hotspots, viirs_hotspots)
-    }else{
-      hotspots  <- modis_hotspots
-    }
+   modis_file <- file.path(
+  "D:/Spatial_Data/Fire/MODIS/modis",
+  perimeter$Fire_Year,
+  paste0("modis_", perimeter$Fire_Year, "_United_States.csv")
+)
+
+if (!file.exists(modis_file)) {
+  warning("Missing MODIS file for year ", perimeter$Fire_Year, ": ", modis_file)
+  next
+}
+modis_hotspots <- read.csv(modis_file)
+
+if (perimeter$Fire_Year %in% 2012:2026) {
+  viirs_file <- file.path(
+    "D:/Spatial_Data/Fire/VIIRS/viirs-snpp",
+    perimeter$Fire_Year,
+    paste0("viirs-snpp_", perimeter$Fire_Year, "_United_States.csv")
+  )
+
+  if (file.exists(viirs_file)) {
+    viirs_hotspots <- read.csv(viirs_file)
+    names(viirs_hotspots) <- names(modis_hotspots)
+    hotspots <- rbind(modis_hotspots, viirs_hotspots)
+  } else {
+    warning("Missing VIIRS file for year ", perimeter$Fire_Year, "; using MODIS only.")
+    hotspots <- modis_hotspots
+  }
+} else {
+  hotspots <- modis_hotspots
+}
     
     hotspots$JDAY <- as.numeric(lubridate::yday(hotspots$acq_date))
     hotspots$ACQ_TIME <- as.numeric(format(hotspots$acq_time, digits=4))/2400

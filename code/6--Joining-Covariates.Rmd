@@ -39,11 +39,17 @@ conflicted::conflicts_prefer(dplyr::filter)
 Load Data
 
 ```{r load-data}
-allplots <- st_read(here("data", "processed", "fuels_analysis.gpkg"),
-  layer = "all_plots_selected")
+gpkg <- here("data", "processed", "fuels_analysis.gpkg")
 
-transects <- st_read(here("data", "processed", "fuels_analysis.gpkg"),
-  layer = "transects_selected")
+#read in and combine different plot and transect datasets
+read_stack <- function(layers) {
+  map(set_names(layers), \(l) st_read(gpkg, layer = l, quiet = TRUE)) %>%
+    bind_rows(.id = "Dataset") %>%
+    mutate(uid = row_number())
+}
+
+transects <- read_stack(paste0("transects_selected_", c("burn", "remo", "rear")))
+allplots  <- read_stack(paste0("all_plots_", c("selected", "treated", "untreated")))
 
 state <- st_read("D:/Spatial_Data/States/cb_2018_us_state_20m.shp") %>%
   filter(STUSPS == "CO") %>% 
@@ -174,7 +180,8 @@ treats <- treats %>%
   mutate(Trt_Type = case_when(
     MGT_TYPE == "Wildfire" ~ "Wildfire",
     ACTIVITY %in% c("Removal", "Pile Burn") ~ "Removal",
-    ACTIVITY %in% "Broadcast Burn" ~ "Broadcast Burn"
+    ACTIVITY %in% "Broadcast Burn" ~ "Broadcast Burn",
+    ACTIVITY %in% c("Pile Fuels", "Mastication", "Manual", "Mulching", "Mechanical", "Lop and Scatter", "Chemical") ~ "Rearrangement"
   ))
 ```
 
@@ -189,8 +196,14 @@ transects <- transects %>%
 # left = TRUE ensures we keep all transect points, even if they have NO treatments
 joined_raw <- st_join(transects, treats, join = st_intersects, left = TRUE)
 
+joined_raw <- joined_raw %>%
+  mutate(
+    own_fire = coalesce(MGT_TYPE == "Wildfire" & YEAR_COMP == Fire_Year, FALSE),
+    across(c(YEAR_COMP, Trt_Type, OBJECTID), ~replace(.x, own_fire, NA))
+  )
+
 #In the case of multiple treatments in the same year, assign a hierarchy to choosing Trt_Type
-trt_priority <- c("Wildfire", "Broadcast Burn", "Removal")
+trt_priority <- c("Wildfire", "Broadcast Burn", "Removal", "Rearrangement")
 
 # Clean up the geometry and process the overlaps
 # We drop geometry temporarily to make the group/summarize operations fast on RAM
@@ -233,6 +246,8 @@ transects <- transects %>%
 Join Plots
 
 ```{r}
+add_plot_trts <- function(allplots, treats) {
+
 # Add structural tracking columns to the plots base
 allplots_base <- allplots %>%
   mutate(
@@ -364,7 +379,18 @@ allplots_final <- allplots_base %>%
   select(-plot_id, -total_plot_area, -treated_area_no_overlap) %>%
   mutate(across(starts_with("Prop_"), ~coalesce(., 0))) 
 
-allplots <- allplots_final
+allplots_final
+}
+
+allplots <- split(allplots, allplots$Fire_Year) %>%
+  map(\(p) add_plot_trts(
+    p,
+    filter(treats, !(coalesce(MGT_TYPE == "Wildfire", FALSE) & 
+                     YEAR_COMP == p$Fire_Year[1]))
+  )) %>%
+  bind_rows() %>%
+  mutate(across(starts_with("Prop_"), ~coalesce(.x, 0))) %>%
+  arrange(uid)
 ```
 
 # Pre-Fire Fuels
@@ -414,7 +440,7 @@ evt_frac <- exact_extract(
   evt,
   allplots,
   fun = "frac",
-  append_cols = "Plot_ID",
+  append_cols = "uid",          # changed
   progress = FALSE
 )
 
@@ -425,15 +451,15 @@ evt_prop <- evt_frac %>%
                values_to = "frac") %>%
   mutate(value = as.numeric(value)) %>%
   left_join(lookup, by = "value") %>%
-  group_by(Plot_ID, clean) %>%
+  group_by(uid, clean) %>%      # changed
   summarise(prop = sum(frac, na.rm = TRUE), .groups = "drop") %>%
   pivot_wider(names_from = clean, values_from = prop, values_fill = 0) %>%
-  select(Plot_ID, Prop_Conifer, Prop_Conifer_Hardwood, Prop_Hardwood, Prop_Grassland, Prop_Shrubland, Prop_Riparian, Prop_Exotic_Herbaceous)
+  select(uid, Prop_Conifer, Prop_Conifer_Hardwood, Prop_Hardwood, Prop_Grassland, Prop_Shrubland, Prop_Riparian, Prop_Exotic_Herbaceous)   # changed
   # dropping some groups with very low cover
 
 # Join back onto plots
 allplots <- allplots %>%
-  left_join(evt_prop, by = "Plot_ID") 
+  left_join(evt_prop, by = "uid")   # changed
 ```
 
 ## Canopy Cover
@@ -559,6 +585,8 @@ rdnbr_rast <- lapply(rdnbrlist, terra::rast)
 # Extract fire name/ID from filenames to use as a matching key
 fire_names <- tools::file_path_sans_ext(basename(rdnbrlist))
 names(rdnbr_rast) <- fire_names
+
+
 ```
 
 Join transects
@@ -594,12 +622,12 @@ transects <- transects_proj %>%
 
 #Sort start of transects into L/M/H based on average severity of first 5 points
 transects <- transects %>%
-  group_by(Transect_ID) %>% 
+  group_by(Dataset, Transect_ID) %>% 
 mutate(
     start_value = mean(RdNBR[Point_Num %in% 1:5], na.rm = TRUE),
     Starting_Sev = case_when(
-      start_value <= 338              ~ "Low",
-      start_value >= 339 & start_value <= 726 ~ "Moderate",
+      start_value < 339              ~ "Low",
+      start_value >= 339 & start_value < 727 ~ "Moderate",
       start_value >= 727              ~ "High",
     )
   ) %>%
@@ -679,20 +707,63 @@ allplots <- st_transform(allplots_with_rdnbr, target_crs)
 # Save Datasets
 
 ```{r}
-st_write(
-  obj = transects,
-  dsn = "data/processed/fuels_analysis.gpkg",
-  layer = "transectsDS",
-  driver = "GPKG",
-  delete_layer= TRUE
-)
+# st_write(
+#   obj = transects,
+#   dsn = "data/processed/fuels_analysis.gpkg",
+#   layer = "transectsDS",
+#   driver = "GPKG",
+#   delete_layer= TRUE
+# )
+# 
+# st_write(
+#   obj = allplots,
+#   dsn = "data/processed/fuels_analysis.gpkg",
+#   layer = "allplotsDS",
+#   driver = "GPKG",
+#   delete_layer= TRUE
+# )
 
-st_write(
-  obj = allplots,
-  dsn = "data/processed/fuels_analysis.gpkg",
-  layer = "allplotsDS",
-  driver = "GPKG",
-  delete_layer= TRUE
-)
+save_split <- function(x) {
+  iwalk(split(x, x$Dataset), \(d, nm)
+    st_write(select(d, -uid, -Dataset), gpkg,
+             layer = paste0(nm, "_DS"), delete_layer = TRUE))
+}
+gc()
+save_split(transects)
+save_split(allplots)
+```
+
+```{r}
+na_by_incident <- allplots %>%
+  sf::st_drop_geometry() %>% # no-op if already a plain data.frame/tibble
+  mutate(across(everything(), ~ is.na(.x))) %>%
+  group_by(Incid_Name) %>%
+  summarise(
+    across(everything(), ~ any(.x)),
+    .groups = "drop"
+  ) %>%
+  pivot_longer(
+    cols = -Incid_Name,
+    names_to = "column",
+    values_to = "has_na"
+  ) %>%
+  filter(has_na) %>%
+  group_by(Incid_Name) %>%
+  summarise(
+    na_columns = paste(column, collapse = ", "),
+    n_na_columns = n(),
+    .groups = "drop"
+  )
+
+na_by_incident
+
+na_counts <- allplots %>%
+  sf::st_drop_geometry() %>%
+  group_by(Incid_Name) %>%
+  summarise(
+    across(everything(), ~ sum(is.na(.x))),
+    .groups = "drop"
+  ) %>%
+  filter(if_any(-Incid_Name, ~ .x > 0))
 ```
 
