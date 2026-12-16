@@ -132,4 +132,3 @@ if(!dir.exists( here("data", "raw", "LANDFIRE", "US_105_CC"))){
   file.remove(temp)
 }
 ```
-

@@ -1,0 +1,254 @@
+---
+title: "Test Point Number Interaction - All Treatments"
+author: "Elizabeth Buhr"
+date: "`r Sys.Date()`"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+
+library(tidyverse)
+library(sf)
+library(here)
+library(lme4)
+library(sjPlot)     # tab_model
+library(ggeffects)
+library(emmeans)
+```
+
+# Configuration
+
+Everything that differs between treatments lives here. The rest of the document
+loops over it, so there is no copy/paste per treatment.
+
+```{r config}
+# label = what shows up in headings/files, value = suffix used in data frame names
+treatments <- c(Burn = "burn", Rearrangement = "rear", Removal = "remo")
+directions <- c(Entering = "enter", Exiting = "exit")
+severities <- c(Low = "low", Moderate = "mod", High = "high")
+
+get_df <- function(trt, dir, sev) trt_dfs[[trt]][[dir]][[sev]]
+
+fit_one <- function(df) {
+  lmer(RdNBR ~ Type * Point_Num + (1 | Incid_Name/Transect_ID),
+       data = df, REML = TRUE)
+}
+
+diag_plots <- function(fit) {
+  par(mfrow = c(1, 2))
+  qqnorm(resid(fit), main = "Q-Q Plot of Residuals")
+  qqline(resid(fit), col = "red")
+  plot(fitted(fit), resid(fit),
+       xlab = "Fitted Values", ylab = "Residuals",
+       main = "Residuals vs Fitted")
+  abline(h = 0, col = "red", lty = 2)
+  par(mfrow = c(1, 1))
+}
+
+get_diff <- function(fit, sev) {
+  emm <- emmeans::emmeans(fit, ~ Type | Point_Num)
+  emmeans::contrast(emm, method = "revpairwise") %>%   # treated direction - control
+    confint() %>%
+    as_tibble() %>%
+    mutate(severity  = sev,
+           Point_Num = as.numeric(as.character(Point_Num)))
+}
+
+custom_titles <- c("High" = "High Starting Sev.",
+                   "Moderate" = "Moderate Starting Sev.",
+                   "Low" = "Low Starting Sev.")
+
+make_fig <- function(diff_all, dir, show_50m = (dir == "Exiting")) {
+  # Annotation positions scale with the data so they work for every treatment
+  rng       <- range(c(diff_all$lower.CL, diff_all$upper.CL), na.rm = TRUE)
+  span      <- diff(rng)
+  text_y    <- rng[2] - 0.05 * span
+  bracket_y <- rng[1] - 0.04 * span
+  label_y   <- rng[1] + 0.02 * span
+
+  high_df <- data.frame(severity = factor("High", levels = levels(diff_all$severity)))
+
+  p <- ggplot(diff_all, aes(x = Point_Num, y = estimate)) +
+    annotate("rect", xmin = 5.5, xmax = 10.5, ymin = -Inf, ymax = Inf,
+             alpha = 0.08, fill = "blue") +
+    geom_hline(yintercept = 0, linetype = "dashed") +
+    geom_errorbar(aes(ymin = lower.CL, ymax = upper.CL),
+                  width = 0.2, linewidth = 0.6) +
+    geom_line(linewidth = 0.5) +
+    geom_point(size = 3) +
+    geom_text(data = high_df,
+              aes(x = 8, y = text_y, label = "Treatment \nZone"),
+              size = 8, color = "blue", inherit.aes = FALSE)
+
+  if (show_50m) {
+    p <- p +
+      geom_segment(data = high_df,
+                   aes(x = 1, y = bracket_y, xend = 2, yend = bracket_y),
+                   linewidth = 0.5, color = "blue",
+                   arrow = arrow(length = unit(0.15, "cm"),
+                                 type = "closed", ends = "both"),
+                   inherit.aes = FALSE) +
+      geom_text(data = high_df,
+                aes(x = 1.5, y = label_y, label = "50m"),
+                size = 8, color = "blue", inherit.aes = FALSE)
+  }
+
+  p +
+    scale_x_continuous(breaks = 1:10) +
+    facet_wrap(~severity, labeller = as_labeller(custom_titles), nrow = 1) +
+    labs(x = "Transect Point",
+         y = paste0("RdNBR Difference (", dir, " - Control)")) +
+    theme_bw(base_size = 13) +
+    theme(strip.text   = element_text(face = "bold", size = 28),
+          panel.grid.minor = element_blank(),
+          axis.text.y  = element_text(size = 28),
+          axis.text.x  = element_text(size = 28),
+          axis.title.y = element_text(size = 28),
+          axis.title.x = element_text(size = 28))
+}
+```
+
+# Create datasets
+
+Each treatment has its own transect layer in `fuels_analysis.gpkg`
+(`transects_selected_burn_DS`, `transects_selected_rear_DS`,
+`transects_selected_remo_DS`). Each layer is split into entering vs. exiting
+(each paired with that dataset's controls) and then by starting severity,
+giving 18 data frames in the nested list `trt_dfs[[treatment]][[direction]][[severity]]`
+(e.g. `trt_dfs$burn$enter$low`).
+
+```{r make-datasets}
+gpkg <- here("data/processed/fuels_analysis.gpkg")
+
+load_transects <- function(trt) {
+  st_read(gpkg, layer = paste0("transects_selected_", trt, "_DS"), quiet = TRUE) %>%
+    st_drop_geometry() %>%
+    mutate(
+      across(any_of(c("Event_ID", "Incid_Name", "Transect_ID")), factor),
+      # Point_Num as a factor ordered 1..10 (one level per point, no linearity assumed)
+      Point_Num = factor(Point_Num,
+                         levels = sort(unique(as.numeric(as.character(Point_Num))))),
+      Type = factor(Type, levels = c("control", "entering", "exiting"))
+    )
+}
+
+dir_type <- c(enter = "entering", exit = "exiting")
+
+trt_dfs <- map(set_names(treatments), function(trt) {
+  tr <- load_transects(trt)
+
+  map(set_names(directions), function(dir) {
+    keep <- dir_type[[dir]]
+    d <- tr %>%
+      filter(Type %in% c("control", keep)) %>%
+      mutate(Type = factor(Type, levels = c("control", keep)))
+
+    map(set_names(severities), function(sev) {
+      sev_label <- names(severities)[match(sev, severities)]
+      d %>% filter(Starting_Sev == sev_label)
+    })
+  })
+})
+
+# Transects per dataset (10 points per transect)
+trt_counts <- expand_grid(Treatment = names(treatments),
+                          Direction = names(directions),
+                          Severity  = names(severities)) %>%
+  mutate(df = pmap(list(treatments[Treatment], directions[Direction], severities[Severity]),
+                   ~ get_df(..1, ..2, ..3)),
+         control  = map_int(df, ~ n_distinct(.x$Transect_ID[.x$Type == "control"])),
+         treated  = map_int(df, ~ n_distinct(.x$Transect_ID[.x$Type != "control"]))) %>%
+  select(-df)
+
+knitr::kable(trt_counts)
+```
+
+# Fit all models
+
+```{r fit-all}
+# fits[[treatment]][[direction]][[severity]]
+fits <- map(treatments, function(trt)
+  map(directions, function(dir)
+    map(severities, function(sev) {
+      df <- get_df(trt, dir, sev)
+      if (nrow(df) == 0 || n_distinct(df$Type) < 2) return(NULL)  # nothing to model
+      fit_one(df)
+    })))
+```
+
+### Sample size and fit check
+
+Rearrangement and Removal likely have fewer transects than Burn, so check for
+singular fits (random-effect variance estimated at ~0) before interpreting.
+
+```{r fit-check}
+fit_check <- expand_grid(Treatment = names(treatments),
+                         Direction = names(directions),
+                         Severity  = names(severities)) %>%
+  mutate(fit        = pmap(list(Treatment, Direction, Severity),
+                           function(t, d, s) fits[[t]][[d]][[s]])) %>%
+  filter(!map_lgl(fit, is.null)) %>%
+  mutate(n_obs      = map_int(fit, nobs),
+         n_transect = map_int(fit, ~ as.integer(ngrps(.x)[1])),
+         n_fires    = map_int(fit, ~ as.integer(ngrps(.x)[2])),
+         singular   = map_lgl(fit, isSingular)) %>%
+  select(-fit)
+
+knitr::kable(fit_check)
+```
+
+# Model results, diagnostics, and figures
+
+```{r results-loop, results='asis', fig.width=12, fig.height=5}
+dir.create("documents/figures", recursive = TRUE, showWarnings = FALSE)
+diff_store <- list()
+
+for (trt in names(treatments)) {
+  cat("\n\n# ", trt, " Models\n")
+
+  for (dir in names(directions)) {
+    cat("\n\n## ", dir, " (", trt, ")\n")
+
+    for (sev in names(severities)) {
+      cat("\n\n### ", sev, " ", dir, " Model (", trt, ")\n\n")
+      fit <- fits[[trt]][[dir]][[sev]]
+      if (is.null(fit)) {
+        cat("No model: this dataset is empty or has no control/treated contrast.\n")
+        next
+      }
+      cat(tab_model(fit)$knitr)
+      diag_plots(fit)
+    }
+
+    cat("\n\n### ", dir, " Effect (", trt, ")\n\n")
+
+    fit_list <- compact(fits[[trt]][[dir]])   # drop severities with no model
+    if (length(fit_list) == 0) next
+
+    diff_all <- imap_dfr(fit_list, ~ get_diff(.x, .y)) %>%
+      mutate(severity = factor(severity, levels = c("High", "Moderate", "Low")),
+             Zone = if_else(Point_Num <= 5, "Outside Treatment", "Inside Treatment"))
+
+    diff_store[[paste(trt, dir)]] <- diff_all %>%
+      mutate(Treatment = trt, Direction = dir)
+
+    fig <- make_fig(diff_all, dir)
+    print(fig)
+
+    ggsave(filename = sprintf("documents/figures/%s_%s_Effect.png", trt, dir),
+           plot = fig, width = 20.72, height = 7.25, units = "in", dpi = 300)
+  }
+}
+```
+
+# Combined estimates
+
+All point-by-point differences (treated direction - control) with 95% CIs, for
+every treatment, direction, and severity.
+
+```{r combined-estimates}
+all_diffs <- bind_rows(diff_store)
+write_csv(all_diffs, "documents/figures/all_treatment_point_differences.csv")
+print(all_diffs, n = 20)
+```

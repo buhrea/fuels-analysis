@@ -109,7 +109,7 @@ transects <- transects %>%
 Join topography data to plots.
 
 ```{r plots-topo}
-north_plots <- extract(northness, allplots, fun = mean)
+north_plots <- extract(northness, allplots, fun = mean, na.rm = TRUE)
 elev_plots <- extract(elevation, allplots, fun = mean)
 slope_plots <- extract(slope, allplots, fun = mean)
 
@@ -385,12 +385,38 @@ allplots_final
 allplots <- split(allplots, allplots$Fire_Year) %>%
   map(\(p) add_plot_trts(
     p,
-    filter(treats, !(coalesce(MGT_TYPE == "Wildfire", FALSE) & 
-                     YEAR_COMP == p$Fire_Year[1]))
+    filter(treats,
+           YEAR_COMP <= p$Fire_Year[1],
+           !(coalesce(MGT_TYPE == "Wildfire", FALSE) &
+             YEAR_COMP == p$Fire_Year[1]))
   )) %>%
   bind_rows() %>%
   mutate(across(starts_with("Prop_"), ~coalesce(.x, 0))) %>%
   arrange(uid)
+
+parents <- allplots %>%
+  filter(Dataset == "all_plots_selected") %>%
+  select(p_event = Event_ID, p_radius = Radius, whole_prop = Prop_Treated)
+
+matches <- allplots %>%
+  select(uid, Event_ID, Radius, Dataset, portion_prop = Prop_Treated) %>%
+  st_point_on_surface() %>%
+  st_join(parents) %>%
+  st_drop_geometry() %>%
+  filter(Event_ID == p_event, Radius == p_radius)
+
+# each row should match exactly one whole plot
+stopifnot(nrow(matches) == nrow(allplots), !anyDuplicated(matches$uid))
+
+# before overwriting: treated should be near 1, untreated near 0
+matches %>%
+  group_by(Dataset) %>%
+  summarise(min = min(portion_prop), max = max(portion_prop))
+
+allplots <- allplots %>%
+  left_join(select(matches, uid, whole_prop), by = "uid") %>%
+  mutate(Prop_Treated = whole_prop) %>%
+  select(-whole_prop)
 ```
 
 # Pre-Fire Fuels
@@ -723,6 +749,11 @@ allplots <- st_transform(allplots_with_rdnbr, target_crs)
 #   delete_layer= TRUE
 # )
 
+#Drop 2026 fire, no available burn severity data yet
+allplots  <- filter(allplots,  toupper(Incid_Name) != "FERRIS")
+transects <- filter(transects, toupper(Incid_Name) != "FERRIS")
+
+#
 save_split <- function(x) {
   iwalk(split(x, x$Dataset), \(d, nm)
     st_write(select(d, -uid, -Dataset), gpkg,
@@ -765,5 +796,26 @@ na_counts <- allplots %>%
     .groups = "drop"
   ) %>%
   filter(if_any(-Incid_Name, ~ .x > 0))
+
+bad <- allplots %>%
+  filter(toupper(Incid_Name) == "TWELVE", is.na(TCC))
+
+bad %>%
+  select(uid, Dataset, Radius, Fire_Year) %>%
+  st_join(select(treats, YEAR_COMP)) %>%
+  st_drop_geometry() %>%
+  group_by(uid, Dataset, Radius, Fire_Year) %>%
+  summarise(earliest_trt = min(YEAR_COMP), .groups = "drop")
+
+range(as.numeric(names(tcc_file_map)))  # years you have rasters for
+
+"2024" %in% names(tcc_file_map)   # FALSE = that year's file is missing
+
+r <- rast(tcc_file_map[["2024"]])
+v <- vect(st_transform(bad, crs(r)))
+
+same.crs(r, rast(tcc_file_map[[1]]))
+ext(r); ext(v)                    # do they overlap?
+terra::extract(r, v, fun = mean, na.rm = TRUE)
 ```
 

@@ -1,0 +1,312 @@
+---
+title: "Random Forest Models: Cumulative, Inside, and Outside Treatments"
+author: "Elizabeth Buhr"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    df_print: paged
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+```
+
+```{r packages, include=FALSE}
+library(tidyverse)
+library(sf)
+library(here)
+library(ranger)
+library(tidymodels)
+library(DALEXtra)
+library(spatialsample)
+library(pdp)
+
+conflicted::conflicts_prefer(yardstick::rmse)
+conflicted::conflicts_prefer(dplyr::filter)
+conflicted::conflicts_prefer(dplyr::select)
+
+set.seed(123)
+```
+
+# Load data
+
+```{r data}
+gpkg <- here("data", "processed", "fuels_analysis.gpkg")
+
+layers <- c(Cumulative = "all_plots_selected_DS",
+            Inside     = "all_plots_treated_DS",
+            Outside    = "all_plots_untreated_DS")
+
+plot_data <- map(layers, \(lyr) {
+  st_read(gpkg, layer = lyr, quiet = TRUE) |>
+    mutate(Northness = replace_na(Northness, 0))
+})
+
+responses  <- c(High = "Prop_High_Sev", ModHigh = "Prop_Mod_High_Sev")
+radii      <- c(100, 250, 500)
+candidates <- c("Prop_Treated", "Northness", "Elevation", "Slope",
+                "Daily_Area", "TCC", "Prop_Conifer", "Prop_Hardwood")
+```
+
+## Data checks
+
+Look at these before interpreting any model. `Prop_Treated` and the severity
+proportions should mean what you expect in each layer.
+
+```{r checks}
+imap(plot_data, \(d, area) {
+  d |>
+    st_drop_geometry() |>
+    select(Radius, all_of(c(unname(responses), candidates))) |>
+    pivot_longer(-Radius, names_to = "variable") |>
+    group_by(Radius, variable) |>
+    summarise(n = n(), n_missing = sum(is.na(value)),
+              min = min(value, na.rm = TRUE), max = max(value, na.rm = TRUE),
+              .groups = "drop") |>
+    mutate(area = area, .before = 1)
+}) |>
+  list_rbind()
+```
+
+# Model function
+
+Same workflow as before: 80/20 split, spatial clustering CV, tuning on RMSE,
+2000 trees. Predictors that are constant within a subset are dropped.
+
+```{r fit-function}
+fit_rf <- function(area, response, radius, seed = 123) {
+  set.seed(seed)
+
+  d <- plot_data[[area]] |>
+    filter(Radius == radius, !is.na(.data[[response]]))
+
+  preds <- candidates[map_lgl(candidates,
+                              \(v) n_distinct(d[[v]], na.rm = TRUE) > 1)]
+
+  has_na <- preds[map_lgl(preds, \(v) anyNA(d[[v]]))]
+  if (length(has_na) > 0) {
+    stop(area, " ", radius, " m has missing values in: ",
+         paste(has_na, collapse = ", "))
+  }
+
+  split <- initial_split(d, strata = all_of(response), prop = 0.8)
+  train <- training(split)
+  folds <- spatial_clustering_cv(train)
+
+  wf <- workflow() |>
+    add_recipe(recipe(reformulate(preds, response), data = train)) |>
+    add_model(
+      rand_forest(mtry = tune(), trees = 2000, min_n = tune()) |>
+        set_mode("regression") |>
+        set_engine("ranger")
+    )
+
+  grid <- grid_regular(mtry(range = c(1L, length(preds))),
+                       min_n(range = c(1L, 40L)),
+                       levels = 5)
+
+  tuned    <- tune_grid(wf, resamples = folds, grid = grid,
+                        metrics = metric_set(rmse, rsq))
+  best     <- select_best(tuned, metric = "rmse")
+  final_wf <- finalize_workflow(wf, best)
+
+  cv   <- fit_resamples(final_wf, resamples = folds,
+                        metrics = metric_set(rmse, rsq))
+  last <- last_fit(final_wf, split, metrics = metric_set(rmse, rsq))
+  fit  <- extract_workflow(last)
+
+  explainer <- explain_tidymodels(
+    fit,
+    data = d |> st_drop_geometry() |> select(all_of(preds)),
+    y = d[[response]],
+    label = paste(area, response, radius),
+    verbose = FALSE
+  )
+
+  list(
+    preds = preds, n = nrow(d), fit = fit, explainer = explainer,
+    train = st_drop_geometry(train),
+    metrics = bind_rows(
+      collect_metrics(cv)   |> transmute(set = "Spatial CV", .metric, value = mean),
+      collect_metrics(last) |> transmute(set = "Test", .metric, value = .estimate)
+    ),
+    test_pred = collect_predictions(last),
+    vip = variable_importance(explainer, variables = preds),
+    pdp = model_profile(explainer, variables = preds, N = NULL)
+  )
+}
+```
+
+# Fit all 18 models
+
+```{r fit-all}
+doParallel::registerDoParallel()
+
+model_grid <- expand_grid(area = names(layers),
+                          response = unname(responses),
+                          radius = radii)
+
+model_grid$model <- pmap(model_grid, fit_rf)
+
+model_grid <- model_grid |>
+  mutate(area = factor(area, levels = names(layers)),
+         Radius = factor(radius))
+```
+
+# Performance
+
+```{r performance}
+performance <- model_grid |>
+  mutate(n = map_int(model, "n"),
+         predictors = map_chr(model, \(m) paste(m$preds, collapse = ", ")),
+         metrics = map(model, "metrics")) |>
+  select(area, response, radius, n, metrics, predictors) |>
+  unnest(metrics) |>
+  pivot_wider(names_from = c(set, .metric), values_from = value)
+
+performance
+```
+
+```{r obs-pred, fig.width=10, fig.height=8}
+obs_pred <- model_grid |>
+  mutate(p = map2(model, response, \(m, r)
+                  tibble(observed = m$test_pred[[r]],
+                         predicted = m$test_pred$.pred))) |>
+  select(area, response, Radius, p) |>
+  unnest(p)
+
+for (r in responses) {
+  print(
+    ggplot(filter(obs_pred, response == r), aes(observed, predicted)) +
+      geom_point(alpha = 0.3) +
+      geom_abline(linetype = "dashed", color = "red") +
+      facet_grid(area ~ Radius) +
+      labs(title = r, x = "Observed", y = "Predicted") +
+      theme_bw()
+  )
+}
+```
+
+# Variable importance and partial dependence
+
+```{r labels}
+scale_colors <- c("100" = "#56B4E9", "250" = "#E69F00", "500" = "#009E73")
+
+resp_labels <- c(Prop_High_Sev = "Proportion high severity",
+                 Prop_Mod_High_Sev = "Proportion moderate/high severity")
+
+var_labels <- c(Daily_Area = "Daily Area Burned", Elevation = "Elevation",
+                Northness = "Northness", Prop_Conifer = "Prop. Conifer",
+                Prop_Hardwood = "Prop. Hardwood", Prop_Treated = "Prop. Treated",
+                Slope = "Slope", TCC = "Pre-Treatment TCC")
+```
+
+```{r vip, fig.width=11, fig.height=5}
+summarise_vip <- function(v) {
+  v <- as.data.frame(v)
+  full <- mean(v$dropout_loss[v$variable == "_full_model_"])
+  v |>
+    filter(!variable %in% c("_full_model_", "_baseline_"), permutation > 0) |>
+    group_by(variable) |>
+    summarise(increase = mean(dropout_loss - full),
+              lo = quantile(dropout_loss - full, 0.025),
+              hi = quantile(dropout_loss - full, 0.975))
+}
+
+vip_df <- model_grid |>
+  mutate(v = map(model, \(m) summarise_vip(m$vip))) |>
+  select(area, response, Radius, v) |>
+  unnest(v)
+
+vip_plots <- map(set_names(unname(responses)), \(r) {
+  ggplot(filter(vip_df, response == r),
+         aes(increase, reorder(variable, increase), color = Radius)) +
+    geom_pointrange(aes(xmin = lo, xmax = hi),
+                    position = position_dodge(width = 0.6), size = 0.4) +
+    scale_color_manual(values = scale_colors, name = "Radius (m)") +
+    scale_y_discrete(labels = var_labels) +
+    facet_wrap(~ area) +
+    labs(title = resp_labels[[r]],
+         x = "Increase in RMSE (permuted - full model)", y = NULL) +
+    theme_bw()
+})
+walk(vip_plots, print)
+```
+
+```{r pdp, fig.width=11, fig.height=4}
+pdp_df <- model_grid |>
+  mutate(p = map(model, \(m) as_tibble(m$pdp$agr_profiles) |>
+                   transmute(variable = as.character(`_vname_`),
+                             x = `_x_`, yhat = `_yhat_`))) |>
+  select(area, response, Radius, p) |>
+  unnest(p)
+
+pdp_plots <- map(set_names(unname(responses)), \(r) {
+  ggplot(filter(pdp_df, response == r, variable == "Prop_Treated"),
+         aes(x, yhat, color = Radius)) +
+    geom_line(linewidth = 1) +
+    scale_color_manual(values = scale_colors, name = "Radius (m)") +
+    facet_wrap(~ area) +
+    labs(title = resp_labels[[r]], x = "Proportion of area treated",
+         y = "Predicted proportion") +
+    theme_bw()
+})
+walk(pdp_plots, print)
+```
+
+# Daily area burned x proportion treated
+
+```{r interaction, fig.width=10, fig.height=8}
+pred_fun <- function(object, newdata) {
+  mean(predict(object, new_data = newdata)$.pred)
+}
+
+int_vars <- c("Prop_Treated", "Daily_Area")
+
+int_df <- model_grid |>
+  filter(map_lgl(model, \(m) all(int_vars %in% m$preds))) |>
+  mutate(pd = map(model, \(m) as_tibble(
+    pdp::partial(m$fit, pred.var = int_vars, train = m$train,
+                 pred.fun = pred_fun, chull = TRUE)))) |>
+  select(area, response, Radius, pd) |>
+  unnest(pd)
+
+for (r in responses) {
+  print(
+    ggplot(filter(int_df, response == r),
+           aes(Prop_Treated, Daily_Area, fill = yhat)) +
+      geom_raster() +
+      scale_fill_viridis_c(name = "Predicted\nproportion") +
+      facet_grid(area ~ Radius) +
+      labs(title = resp_labels[[r]], x = "Proportion treated",
+           y = "Daily area burned") +
+      theme_bw()
+  )
+}
+```
+
+# Predicted difference: 0 vs. 100% treated
+
+```{r trt-effect}
+trt_effect <- function(m) {
+  if (!"Prop_Treated" %in% m$preds) return(tibble())
+  dat <- m$explainer$data
+  p0 <- mean(predict(m$fit, mutate(dat, Prop_Treated = 0))$.pred)
+  p1 <- mean(predict(m$fit, mutate(dat, Prop_Treated = 1))$.pred)
+  tibble(untreated = p0, treated = p1, abs_diff = p1 - p0,
+         pct_diff = (p1 - p0) / p0 * 100)
+}
+
+effects <- model_grid |>
+  mutate(e = map(model, trt_effect)) |>
+  select(area, response, radius, e) |>
+  unnest(e)
+
+effects
+
+effects |>
+  group_by(area, response) |>
+  summarise(mean_abs_diff = mean(abs_diff),
+            mean_pct_diff = mean(pct_diff), .groups = "drop")
+```
